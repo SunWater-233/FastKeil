@@ -36,20 +36,15 @@ void ClangdClient::SetDiagnosticsCallback(DiagCallback cb) {
 bool ClangdClient::EnsureStarted(const std::wstring& compileCommandsDirW, bool& outJustStarted) {
     outJustStarted = false;
     std::lock_guard<std::mutex> lk(procMu_);
-    if (running_.load() && hProc_ != nullptr) {
+    if (hProc_ || readerThread_.joinable() || stderrThread_.joinable()) {
         DWORD exitCode = 0;
-        if (GetExitCodeProcess(hProc_, &exitCode) && exitCode == STILL_ACTIVE) {
-            if (!compileCommandsDirW.empty() && CanonicalKeyWide(compileCommandsDirW) != CanonicalKeyWide(currentCdbDir_)) {
-                currentCdbDir_ = compileCommandsDirW;
-                JsonValue settings = JsonValue::Object();
-                settings["compilationDatabasePath"] = WideToUtf8(compileCommandsDirW);
-                JsonValue params = JsonValue::Object();
-                params["settings"] = std::move(settings);
-                SendNotification("workspace/didChangeConfiguration", std::move(params));
-            }
+        if (running_.load() && hProc_ && GetExitCodeProcess(hProc_, &exitCode) &&
+            exitCode == STILL_ACTIVE &&
+            CanonicalKeyWide(compileCommandsDirW) == CanonicalKeyWide(currentCdbDir_)) {
             return true;
         }
-        LogMsg(1, "clangd process exited unexpectedly (code=%lu), restarting...", static_cast<unsigned long>(exitCode));
+        // EOF sets running_=false but leaves joinable threads. Also restart on
+        // project switches: --compile-commands-dir is fixed at process creation.
         StopProcessLocked();
     }
     bool ok = StartProcessLocked(compileCommandsDirW);
@@ -69,20 +64,8 @@ void ClangdClient::Shutdown() {
 }
 
 void ClangdClient::NotifyCompileCommandsChanged(const std::wstring& compileCommandsDirW) {
-    if (!running_.load()) return;
-    {
-        std::lock_guard<std::mutex> lk(procMu_);
-        currentCdbDir_ = compileCommandsDirW;
-    }
-
-    // 1. Update clangd compilationDatabasePath
-    JsonValue settings = JsonValue::Object();
-    settings["compilationDatabasePath"] = WideToUtf8(compileCommandsDirW);
-    JsonValue cfgParams = JsonValue::Object();
-    cfgParams["settings"] = std::move(settings);
-    SendNotification("workspace/didChangeConfiguration", std::move(cfgParams));
-
-    // 2. Notify watched file change on compile_commands.json
+    std::lock_guard<std::mutex> lk(procMu_);
+    if (!running_.load() || CanonicalKeyWide(compileCommandsDirW) != CanonicalKeyWide(currentCdbDir_)) return;
     std::wstring cdbFile = compileCommandsDirW + L"\\compile_commands.json";
     JsonValue change = JsonValue::Object();
     change["uri"] = PathWideToFileUri(cdbFile);
@@ -188,14 +171,17 @@ bool ClangdClient::StartProcessLocked(const std::wstring& compileCommandsDirW) {
     CloseHandle(pi.hThread);
 
     hProc_ = pi.hProcess;
-    hStdinWrite_ = hInWrite;
+    {
+        std::lock_guard<std::mutex> lock(writeMu_);
+        hStdinWrite_ = hInWrite;
+    }
     hStdoutRead_ = hOutRead;
     hStderrRead_ = hErrRead;
     currentCdbDir_ = compileCommandsDirW;
     running_.store(true);
 
     {
-        std::lock_guard<std::mutex> dlk(docsMu_);
+        std::lock_guard<std::mutex> dlk(diagMu_);
         openDocs_.clear();
     }
 
@@ -271,8 +257,9 @@ bool ClangdClient::StartProcessLocked(const std::wstring& compileCommandsDirW) {
 void ClangdClient::StopProcessLocked() {
     running_.store(false);
 
-    if (hStdinWrite_) {
-        CloseHandle(hStdinWrite_);
+    {
+        std::lock_guard<std::mutex> lock(writeMu_);
+        if (hStdinWrite_) CloseHandle(hStdinWrite_);
         hStdinWrite_ = nullptr;
     }
     if (hProc_) {
@@ -286,19 +273,10 @@ void ClangdClient::StopProcessLocked() {
         CloseHandle(hJob_);
         hJob_ = nullptr;
     }
-    if (hStdoutRead_) {
-        CancelIoEx(hStdoutRead_, nullptr);
-        CloseHandle(hStdoutRead_);
-        hStdoutRead_ = nullptr;
-    }
-    if (hStderrRead_) {
-        CancelIoEx(hStderrRead_, nullptr);
-        CloseHandle(hStderrRead_);
-        hStderrRead_ = nullptr;
-    }
-
     if (readerThread_.joinable()) readerThread_.join();
     if (stderrThread_.joinable()) stderrThread_.join();
+    if (hStdoutRead_) { CloseHandle(hStdoutRead_); hStdoutRead_ = nullptr; }
+    if (hStderrRead_) { CloseHandle(hStderrRead_); hStderrRead_ = nullptr; }
 
     // Wake up any waiters
     {
@@ -312,9 +290,11 @@ void ClangdClient::StopProcessLocked() {
         pending_.clear();
     }
     {
-        std::lock_guard<std::mutex> dlk(docsMu_);
+        std::lock_guard<std::mutex> dlk(diagMu_);
         openDocs_.clear();
+        latestDiags_.clear();
     }
+    diagCv_.notify_all();
 }
 
 bool ClangdClient::SendMessageRaw(const JsonValue& msg) {
@@ -357,10 +337,10 @@ void ClangdClient::CancelRequest(int64_t reqId) {
 }
 
 bool ClangdClient::SendRequestSync(const std::string& method, JsonValue params, int timeoutMs,
-                                   JsonValue& outResult, std::atomic<int64_t>* trackReqId) {
+                                   JsonValue& outResult, std::stop_token cancel) {
+    if (cancel.stop_requested()) return false;
     if (!running_.load()) return false;
     int64_t id = nextId_.fetch_add(1);
-    if (trackReqId) trackReqId->store(id);
 
     auto req = std::make_shared<PendingRequest>();
     {
@@ -375,21 +355,13 @@ bool ClangdClient::SendRequestSync(const std::string& method, JsonValue params, 
     if (!params.IsNull()) msg["params"] = std::move(params);
 
     if (!SendMessageRaw(msg)) {
-        if (trackReqId) {
-            int64_t expected = id;
-            trackReqId->compare_exchange_strong(expected, 0);
-        }
         std::lock_guard<std::mutex> plk(pendingMu_);
         pending_.erase(id);
         return false;
     }
 
     std::unique_lock<std::mutex> rlk(req->mu);
-    bool finished = req->cv.wait_for(rlk, std::chrono::milliseconds(timeoutMs), [&] { return req->done; });
-    if (trackReqId) {
-        int64_t expected = id;
-        trackReqId->compare_exchange_strong(expected, 0);
-    }
+    bool finished = req->cv.wait_for(rlk, cancel, std::chrono::milliseconds(timeoutMs), [&] { return req->done; });
     if (!finished) {
         rlk.unlock();
         {
@@ -397,7 +369,7 @@ bool ClangdClient::SendRequestSync(const std::string& method, JsonValue params, 
             pending_.erase(id);
         }
         CancelRequest(id);
-        LogMsg(1, "LSP request '%s' (id=%lld) timed out after %d ms", method.c_str(), static_cast<long long>(id), timeoutMs);
+        if (!cancel.stop_requested()) LogMsg(1, "LSP request '%s' (id=%lld) timed out after %d ms", method.c_str(), static_cast<long long>(id), timeoutMs);
         return false;
     }
 
@@ -412,43 +384,21 @@ bool ClangdClient::SyncDocument(const std::string& uri, const std::string& langu
     outJustOpened = false;
     uint64_t h = Fnv1a64(utf8Text);
     std::string docKey = NormalizeUriKey(uri);
-    bool isOpen = false;
-    int32_t newVer = 1;
-    bool changed = false;
-
-    {
-        std::lock_guard<std::mutex> lk(docsMu_);
-        auto it = openDocs_.find(docKey);
-        if (it == openDocs_.end()) {
-            OpenDoc d;
-            d.version = 1;
-            d.contentHash = h;
-            d.languageId = languageId;
-            openDocs_[docKey] = d;
-            isOpen = false;
-            newVer = 1;
-            changed = true;
-        } else if (forceReopen) {
-            it->second.version += 1;
-            it->second.contentHash = h;
-            it->second.languageId = languageId;
-            isOpen = true;
-            newVer = it->second.version;
-            changed = true;
-        } else if (it->second.contentHash != h) {
-            it->second.version += 1;
-            it->second.contentHash = h;
-            isOpen = true;
-            newVer = it->second.version;
-            changed = true;
-        } else {
-            outVersion = it->second.version;
-            return false;
-        }
+    std::lock_guard<std::mutex> lk(docsMu_);
+    std::unique_lock<std::mutex> dlk(diagMu_);
+    auto it = openDocs_.find(docKey);
+    bool isOpen = it != openDocs_.end();
+    if (isOpen && !forceReopen && it->second.contentHash == h && it->second.languageId == languageId) {
+        outVersion = it->second.version;
+        return false;
     }
-
+    // Never reuse a version on close/reopen, even if an old notification is in flight.
+    const int32_t newVer = nextVersion_++;
     outVersion = newVer;
-    if (!changed) return false;
+    if (isOpen && it->second.languageId != languageId) forceReopen = true;
+    openDocs_[docKey] = OpenDoc{newVer, h, languageId};
+    latestDiags_.erase(docKey);
+    dlk.unlock();
 
     if (isOpen && forceReopen) {
         JsonValue td = JsonValue::Object();
@@ -486,12 +436,12 @@ bool ClangdClient::SyncDocument(const std::string& uri, const std::string& langu
 }
 
 void ClangdClient::CloseDocument(const std::string& uri) {
-    bool wasOpen = false;
     std::string docKey = NormalizeUriKey(uri);
-    {
-        std::lock_guard<std::mutex> lk(docsMu_);
-        wasOpen = (openDocs_.erase(docKey) > 0);
-    }
+    std::lock_guard<std::mutex> lk(docsMu_);
+    std::unique_lock<std::mutex> dlk(diagMu_);
+    bool wasOpen = openDocs_.erase(docKey) > 0;
+    latestDiags_.erase(docKey);
+    dlk.unlock();
     if (wasOpen && running_.load()) {
         JsonValue td = JsonValue::Object();
         td["uri"] = uri;
@@ -501,17 +451,9 @@ void ClangdClient::CloseDocument(const std::string& uri) {
     }
 }
 
-void ClangdClient::CancelInFlightCompletion() {
-    int64_t prevId = lastCompletionReqId_.exchange(0);
-    if (prevId > 0 && running_.load()) {
-        CancelRequest(prevId);
-    }
-}
-
 bool ClangdClient::RequestCompletion(const std::string& uri, uint32_t line0, uint32_t char0,
-                                     char triggerChar, int timeoutMs, JsonValue& outResult) {
-    CancelInFlightCompletion();
-
+                                     char triggerChar, int timeoutMs, JsonValue& outResult,
+                                     std::stop_token cancel) {
     JsonValue td = JsonValue::Object();
     td["uri"] = uri;
     JsonValue pos = JsonValue::Object();
@@ -531,11 +473,12 @@ bool ClangdClient::RequestCompletion(const std::string& uri, uint32_t line0, uin
     params["position"] = std::move(pos);
     params["context"] = std::move(ctx);
 
-    return SendRequestSync("textDocument/completion", std::move(params), timeoutMs, outResult, &lastCompletionReqId_);
+    return SendRequestSync("textDocument/completion", std::move(params), timeoutMs, outResult, cancel);
 }
 
 bool ClangdClient::RequestSignatureHelp(const std::string& uri, uint32_t line0, uint32_t char0,
-                                        char triggerChar, int timeoutMs, JsonValue& outResult) {
+                                        char triggerChar, int timeoutMs, JsonValue& outResult,
+                                     std::stop_token cancel) {
     JsonValue td = JsonValue::Object();
     td["uri"] = uri;
     JsonValue pos = JsonValue::Object();
@@ -556,7 +499,7 @@ bool ClangdClient::RequestSignatureHelp(const std::string& uri, uint32_t line0, 
     params["position"] = std::move(pos);
     params["context"] = std::move(ctx);
 
-    return SendRequestSync("textDocument/signatureHelp", std::move(params), timeoutMs, outResult);
+    return SendRequestSync("textDocument/signatureHelp", std::move(params), timeoutMs, outResult, cancel);
 }
 
 uint64_t ClangdClient::CurrentDiagSeq(const std::string& uri) {
@@ -566,27 +509,20 @@ uint64_t ClangdClient::CurrentDiagSeq(const std::string& uri) {
 }
 
 bool ClangdClient::WaitForDiagnostics(const std::string& uri, uint64_t minSeqExclusive,
-                                      int32_t minVersion, int timeoutMs, PublishedDiagnostics& outDiags) {
+                                      int32_t version, int timeoutMs, PublishedDiagnostics& outDiags,
+                                      std::stop_token cancel) {
     std::string key = NormalizeUriKey(uri);
     std::unique_lock<std::mutex> lk(diagMu_);
-    auto pred = [&] {
+    auto matches = [&] {
         auto it = latestDiags_.find(key);
-        if (it == latestDiags_.end()) return false;
-        if (minVersion > 0) {
-            return it->second.version >= minVersion;
-        }
-        return it->second.seq > minSeqExclusive;
+        return it != latestDiags_.end() && it->second.seq > minSeqExclusive &&
+               (version <= 0 || it->second.version == version);
     };
-    if (diagCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs), pred)) {
-        outDiags = latestDiags_[key];
-        return true;
-    }
-    auto it = latestDiags_.find(key);
-    if (it != latestDiags_.end()) {
-        outDiags = it->second;
-        return true;
-    }
-    return false;
+    diagCv_.wait_for(lk, cancel, std::chrono::milliseconds(timeoutMs),
+                     [&] { return !running_.load() || matches(); });
+    if (!running_.load() || cancel.stop_requested() || !matches()) return false;
+    outDiags = latestDiags_.at(key);
+    return true;
 }
 
 bool ClangdClient::GetLatestDiagnostics(const std::string& uri, PublishedDiagnostics& outDiags) {
@@ -648,6 +584,7 @@ void ClangdClient::ReaderLoop() {
     }
 
     running_.store(false);
+    diagCv_.notify_all();
     // Wake all pending requests if clangd died
     std::lock_guard<std::mutex> plk(pendingMu_);
     for (auto& [id, req] : pending_) {
@@ -761,8 +698,12 @@ void ClangdClient::HandleIncomingMessage(const JsonValue& msg) {
 
             DiagCallback cbCopy;
             {
+                const auto key = NormalizeUriKey(pd.uri);
                 std::lock_guard<std::mutex> lk(diagMu_);
-                latestDiags_[NormalizeUriKey(pd.uri)] = pd;
+                const auto doc = openDocs_.find(key);
+                // clangd's didClose notification carries no version.
+                if (doc == openDocs_.end() || doc->second.version != pd.version) return;
+                latestDiags_[key] = pd;
                 cbCopy = diagCb_;
             }
             diagCv_.notify_all();

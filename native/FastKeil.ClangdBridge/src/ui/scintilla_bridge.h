@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace fk::sci {
 
@@ -31,6 +32,7 @@ bool IsForbiddenCppStyle(int rawStyle);
 bool HasSelection(HWND hwnd);
 
 LRESULT GetCurrentPos(HWND hwnd);
+LRESULT GetDocumentPointer(HWND hwnd);
 LRESULT GetLineFromPos(HWND hwnd, LRESULT pos);
 LRESULT GetPosFromLine(HWND hwnd, LRESULT line0);
 int     GetStyleAt(HWND hwnd, LRESULT pos);
@@ -44,6 +46,10 @@ std::string ReadTypedIdentifierFromFocus();
 
 // Walks parent MDI frames to read the edited tab title (without trailing '*').
 std::wstring ReadWindowTitle(HWND hwnd);
+
+// Keys are normalized full paths. Never guess between duplicate basenames.
+std::wstring ResolveEditorKey(const std::wstring& title, const std::wstring& boundKey,
+                              const std::vector<std::wstring>& keys);
 
 // Auto-completion popup helpers
 bool        IsAutoCActive(HWND hwnd);

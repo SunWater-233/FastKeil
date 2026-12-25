@@ -235,6 +235,14 @@ void EditorAssist::InstallOnCurrentThread() {
 
 void EditorAssist::Uninstall() {
     CancelRetriggerTimer();
+    {
+        std::scoped_lock lock(popupMu_, postAutoCMu_, callableMu_);
+        pendingPopup_ = {};
+        pendingPostAutoC_ = {};
+        callableByHwnd_.clear();
+        fallbackCallables_ = {};
+        lastCallableHwnd_ = nullptr;
+    }
     if (callWndRetHook_) {
         UnhookWindowsHookEx(callWndRetHook_);
         callWndRetHook_ = nullptr;
@@ -266,22 +274,26 @@ void EditorAssist::DetachOnExit() {
     }
 }
 
-void EditorAssist::PostDirectPopup(HWND hwnd, LRESULT expectedPos, size_t wordLen, std::string list) {
+void EditorAssist::PostDirectPopup(HWND hwnd, LRESULT document, LRESULT expectedPos,
+                                   std::string prefix, std::string list, std::stop_token cancel) {
     if (!hwnd || list.empty() || showPopupMsg_ == 0) return;
     {
         std::lock_guard<std::mutex> lk(popupMu_);
         pendingPopup_.hwnd = hwnd;
         pendingPopup_.expectedPos = expectedPos;
-        pendingPopup_.wordLen = wordLen;
+        pendingPopup_.document = document;
+        pendingPopup_.prefix = std::move(prefix);
+        pendingPopup_.cancel = cancel;
         pendingPopup_.list = std::move(list);
     }
     PostMessageA(hwnd, showPopupMsg_, 0, 0);
 }
 
-void EditorAssist::UpdateCallableCompletions(HWND hwnd, std::unordered_set<std::string> symbols) {
+void EditorAssist::UpdateCallableCompletions(HWND hwnd, std::unordered_set<std::string> symbols,
+                                             std::stop_token cancel) {
     std::lock_guard<std::mutex> lk(callableMu_);
     if (hwnd) {
-        callableByHwnd_[hwnd] = std::move(symbols);
+        callableByHwnd_[hwnd] = {std::move(symbols), cancel};
         lastCallableHwnd_ = hwnd;
         if (callableByHwnd_.size() > 32) {
             for (auto it = callableByHwnd_.begin(); it != callableByHwnd_.end(); ) {
@@ -290,7 +302,7 @@ void EditorAssist::UpdateCallableCompletions(HWND hwnd, std::unordered_set<std::
             }
         }
     } else {
-        fallbackCallables_ = std::move(symbols);
+        fallbackCallables_ = {std::move(symbols), cancel};
         lastCallableHwnd_ = nullptr;
     }
 }
@@ -300,11 +312,11 @@ bool EditorAssist::IsCallableCompletion(HWND hwnd, std::string_view symbol) {
     std::string key(symbol);
     if (hwnd) {
         if (auto it = callableByHwnd_.find(hwnd); it != callableByHwnd_.end()) {
-            if (it->second.find(key) != it->second.end()) return true;
+            if (it->second.Contains(key)) return true;
         }
     }
     if (lastCallableHwnd_ == nullptr) {
-        return fallbackCallables_.find(key) != fallbackCallables_.end();
+        return fallbackCallables_.Contains(key);
     }
     return false;
 }
@@ -384,6 +396,7 @@ void EditorAssist::OnRetriggerTimer(HWND hwnd) {
     DirectCompletionRequest req;
     req.hwnd = hwnd;
     req.caretPos = pos;
+    req.document = sci::GetDocumentPointer(hwnd);
     req.line1 = static_cast<uint32_t>(line0 + 1);
     req.col1 = static_cast<uint32_t>(col + 1);
     req.listSeparator = sci::GetAutoCSeparator(hwnd);
@@ -403,9 +416,10 @@ void EditorAssist::HandleShowDirectPopup(HWND hwnd) {
     }
 
     if (GetFocus() != popup.hwnd || !sci::IsScintillaHwnd(popup.hwnd)) return;
-    if (sci::GetCurrentPos(popup.hwnd) != popup.expectedPos) return;
+    if (sci::GetDocumentPointer(hwnd) != popup.document || sci::GetCurrentPos(hwnd) != popup.expectedPos) return;
 
-    sci::ShowAutoC(popup.hwnd, popup.wordLen, popup.list);
+    if (popup.cancel.stop_requested() || sci::ReadTypedIdentifierAtCaret(hwnd) != popup.prefix) return;
+    sci::ShowAutoC(popup.hwnd, popup.prefix.size(), popup.list);
 }
 
 LRESULT CALLBACK EditorAssist::CallWndRetProc(int code, WPARAM wParam, LPARAM lParam) {
@@ -477,7 +491,7 @@ void EditorAssist::HandlePostAutoC(HWND hwnd) {
     if (!sci::ReadLine(pending.hwnd, line0, lineText)) return;
 
     size_t col = static_cast<size_t>(pos - lineStart);
-    if (!ShouldInsertFunctionParens(lineText, col, pending.symbol)) return;
+    if (!IsCallableCompletion(hwnd, pending.symbol) || !ShouldInsertFunctionParens(lineText, col, pending.symbol)) return;
 
     LRESULT wordStartPos = pos - static_cast<LRESULT>(pending.symbol.size());
     if (sci::IsForbiddenCppStyle(sci::GetStyleAt(pending.hwnd, wordStartPos))) return;

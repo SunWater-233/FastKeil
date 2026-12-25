@@ -215,7 +215,11 @@ int main() {
     pGetCC(mainPathAcp.c_str(), &unsaved);
     {
         std::unique_lock<std::mutex> lk(g_cbMu);
-        g_cbCv.wait_for(lk, std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; });
+        if (!g_cbCv.wait_for(lk, std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; }) ||
+            g_lastCompletion.find("MODER?0") == std::string::npos) {
+            std::printf("FAIL: Missing warm completion callback or member\n");
+            return 1;
+        }
     }
     auto warmMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     std::printf("[PASS] Warm completion latency: %lld ms\n", static_cast<long long>(warmMs));
@@ -595,6 +599,7 @@ int main() {
             LRESULT caretPos = 0;
             LRESULT targetStart = 0;
             LRESULT targetEnd = 0;
+            int popups = 0;
             int beginUndoCount = 0;
             int endUndoCount = 0;
         };
@@ -608,6 +613,7 @@ int main() {
                 case 2010: return 11;           // SCI_GETSTYLEAT -> SCE_C_IDENTIFIER
                 case 2078: ++st->beginUndoCount; return 0; // SCI_BEGINUNDOACTION
                 case 2079: ++st->endUndoCount; return 0;   // SCI_ENDUNDOACTION
+                case 2100: ++st->popups; return 0; // SCI_AUTOCSHOW
                 case 2102: return 0;            // SCI_AUTOCACTIVE
                 case 2140: return 0;            // SCI_GETREADONLY
                 case 2143: return st->caretPos; // SCI_GETSELECTIONSTART
@@ -721,6 +727,31 @@ int main() {
             return 1;
         }
 
+        // 5. A queued UI message must still match the document, prefix and generation.
+        SetFocus(sciHwnd);
+        st.buf = "HAL";
+        st.caretPos = 3;
+        auto& assist = fk::EditorAssist::Instance();
+        std::stop_source stale;
+        assist.PostDirectPopup(sciHwnd, 0, 3, "HAL", "HAL_Init", stale.get_token());
+        stale.request_stop();
+        pumpMessages();
+        assist.PostDirectPopup(sciHwnd, 0, 3, "ABC", "ABC_Init", {});
+        pumpMessages();
+        assist.PostDirectPopup(sciHwnd, 1, 3, "HAL", "HAL_Init", {});
+        pumpMessages();
+        if (st.popups != 0) {
+            std::printf("FAIL: stale popup was shown\n");
+            return 1;
+        }
+        assist.PostDirectPopup(sciHwnd, 0, 3, "HAL", "HAL_Init", {});
+        pumpMessages();
+        if (st.popups != 1) {
+            std::printf("FAIL: current popup was suppressed\n");
+            return 1;
+        }
+        std::printf("[PASS] Popup checks document, cancellation and typed prefix\n");
+
         fk::EditorAssist::Instance().Uninstall();
         g_mockSci = nullptr;
         DestroyWindow(sciHwnd);
@@ -781,6 +812,59 @@ int main() {
         }
         std::printf("[PASS] C control-flow keywords (switch/while/for/if) included in clangd completion!\n");
     }
+
+    // --- TEST 13: project change must replace clangd's command-line CDB ---
+    auto closeProject = reinterpret_cast<RemoveFn>(GetProcAddress(dll, "closePrj"));
+    if (!closeProject) return 1;
+    auto expectSyntax = [&](const char* project, const char* defs, std::string code, bool reparse,
+                            const char* error) {
+        auto tu = pCreateTU(7, mainPathAcp.c_str(), project);
+        if (!tu) return false;
+        tu->callback = MockUvCallback;
+        tu->defines = defs;
+        tu->includePaths = incPacked.c_str();
+        tu->needReparse = reparse;
+        std::vector<fk::abi::v543::UvUnsavedFile> files = {
+            {mainPathAcp.c_str(), code.data(), static_cast<uint32_t>(code.size()), 0, {}}
+        };
+        int before = g_synCount.load();
+        pCheckSyntax(mainPathAcp.c_str(), &files);
+        std::unique_lock lk(g_cbMu);
+        bool ready = g_cbCv.wait_for(lk, std::chrono::seconds(8), [&] { return g_synCount > before; });
+        bool correct = error ? g_firstDiagMsg.find(error) != std::string::npos : !g_lastDiagCount;
+        if (!ready || tu->hasError || !correct) {
+            std::printf("FAIL: syntax ready=%d failed=%d diag='%s'\n", ready, tu->hasError, g_firstDiagMsg.c_str());
+            return false;
+        }
+        return true;
+    };
+    const auto projectB = fk::WideToAcp(rootW + L"\\projectB.uvprojx");
+    const auto defsB = PackHex({"BOARD_B"});
+    if (!expectSyntax(projectB.c_str(), defsB.c_str(),
+                      "#if !defined(BOARD_B) || defined(STM32F407xx)\n#error Missing_B\n#endif\n", false, nullptr) ||
+        !expectSyntax(prjPathAcp.c_str(), defPacked.c_str(),
+                      "#if !defined(STM32F407xx) || defined(BOARD_B)\n#error Missing_A\n#endif\n", false, nullptr))
+        return 1;
+    std::printf("[PASS] Real clangd project A -> B -> A macro isolation\n");
+
+    // --- TEST 14: forced reparse must pick up header edits with identical main buffer ---
+    const std::string sameMain = "#include \"my_hal.h\"\nint answer = FROM_HEADER;\n";
+    WriteFileBytesW(headerPathW, "#define FROM_HEADER missing_before_reparse\n");
+    if (!expectSyntax(prjPathAcp.c_str(), defPacked.c_str(), sameMain, true, "missing_before_reparse")) return 1;
+    WriteFileBytesW(headerPathW, "#define FROM_HEADER 123\n");
+    if (!expectSyntax(prjPathAcp.c_str(), defPacked.c_str(), sameMain, true, nullptr)) return 1;
+    std::printf("[PASS] needReparse picks up changed header\n");
+
+    // --- TEST 15: remove/reopen must not publish the previous document's diagnostic ---
+    if (!expectSyntax(prjPathAcp.c_str(), defPacked.c_str(), "int x = unknown_symbol_123;\n", false, "unknown_symbol_123")) return 1;
+    pRemove(mainPathAcp.c_str());
+    if (!expectSyntax(prjPathAcp.c_str(), defPacked.c_str(), "int fixed;\n", false, nullptr)) return 1;
+    closeProject(prjPathAcp.c_str());
+    if (pGetCC(mainPathAcp.c_str(), &unsaved) != nullptr) return 1;
+    const auto defsNew = PackHex({"AFTER_CLOSE"});
+    if (!expectSyntax(prjPathAcp.c_str(), defsNew.c_str(),
+                      "#ifndef AFTER_CLOSE\n#error old_project\n#endif\n", false, nullptr)) return 1;
+    std::printf("[PASS] Remove / closePrj / reopen discard previous diagnostics and flags\n");
 
     // --- Clean teardown ---
     pRemove(mainPathAcp.c_str());

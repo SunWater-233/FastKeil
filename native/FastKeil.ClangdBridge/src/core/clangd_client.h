@@ -10,6 +10,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <stop_token>
 #include <thread>
 #include <vector>
 
@@ -50,7 +51,7 @@ public:
     void Shutdown();
     void ForceTerminateOnExit();
 
-    // Reload compile_commands.json in clangd without restarting the process
+    // Notify changes within the current compilation database.
     void NotifyCompileCommandsChanged(const std::wstring& compileCommandsDirW);
 
     // Sync document contents (returns true if didOpen or didChange was sent;
@@ -62,15 +63,17 @@ public:
 
     // LSP requests (thread-safe, synchronous with timeout)
     bool RequestCompletion(const std::string& uri, uint32_t line0, uint32_t char0,
-                           char triggerChar, int timeoutMs, JsonValue& outResult);
-    void CancelInFlightCompletion();
+                           char triggerChar, int timeoutMs, JsonValue& outResult,
+                           std::stop_token cancel = {});
     bool RequestSignatureHelp(const std::string& uri, uint32_t line0, uint32_t char0,
-                              char triggerChar, int timeoutMs, JsonValue& outResult);
+                              char triggerChar, int timeoutMs, JsonValue& outResult,
+                           std::stop_token cancel = {});
 
     // Diagnostics retrieval / wait
     uint64_t CurrentDiagSeq(const std::string& uri);
     bool WaitForDiagnostics(const std::string& uri, uint64_t minSeqExclusive,
-                            int32_t minVersion, int timeoutMs, PublishedDiagnostics& outDiags);
+                            int32_t version, int timeoutMs, PublishedDiagnostics& outDiags,
+                            std::stop_token cancel = {});
     bool GetLatestDiagnostics(const std::string& uri, PublishedDiagnostics& outDiags);
 
     bool UsesUtf8Offsets() const { return usesUtf8Offsets_.load(); }
@@ -78,7 +81,7 @@ public:
 private:
     struct PendingRequest {
         std::mutex mu;
-        std::condition_variable cv;
+        std::condition_variable_any cv;
         bool done = false;
         bool ok = false;
         JsonValue result;
@@ -94,7 +97,7 @@ private:
     void StopProcessLocked();
     bool SendMessageRaw(const JsonValue& msg);
     bool SendRequestSync(const std::string& method, JsonValue params, int timeoutMs,
-                         JsonValue& outResult, std::atomic<int64_t>* trackReqId = nullptr);
+                         JsonValue& outResult, std::stop_token cancel = {});
     void SendNotification(const std::string& method, JsonValue params);
     void CancelRequest(int64_t reqId);
 
@@ -116,16 +119,17 @@ private:
     std::wstring currentCdbDir_;
 
     std::atomic<int64_t> nextId_{ 1 };
-    std::atomic<int64_t> lastCompletionReqId_{ 0 };
 
     std::mutex pendingMu_;
     std::map<int64_t, std::shared_ptr<PendingRequest>> pending_;
 
+    // Serializes assignment of versions with the corresponding LSP writes.
     std::mutex docsMu_;
+    int32_t nextVersion_ = 1;
     std::map<std::string, OpenDoc> openDocs_;
 
     std::mutex diagMu_;
-    std::condition_variable diagCv_;
+    std::condition_variable_any diagCv_;
     std::atomic<uint64_t> diagSeqCounter_{ 1 };
     std::map<std::string, PublishedDiagnostics> latestDiags_;
     DiagCallback diagCb_;

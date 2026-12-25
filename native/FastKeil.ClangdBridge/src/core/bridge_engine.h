@@ -7,6 +7,9 @@
 #include <windows.h>
 #include <atomic>
 #include <condition_variable>
+#include <chrono>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -35,15 +38,21 @@ public:
     const char* ScheduleCodeCompletion(const char* filePathAcp, const void* rawUnsavedVec);
     void ScheduleCheckSyntax(const char* filePathAcp, const void* rawUnsavedVec);
     void RemoveFile(const char* filePathAcp);
+    void CloseProject(const char* prjPathAcp);
     void RegisterProject(const char* prjPathAcp, const void* rawFileListVec);
     void NotifyStatus(void* rawStatusCb, const char* text);
 
 private:
     struct TuSession {
         std::shared_ptr<IKeilTuHandle> handle;
-        std::wstring canonKeyW;
         std::string uri;
-        bool isSyntax = false;
+        std::wstring projectKey;
+        // Serialize resetting the shared ABI block with publishing a result. Never
+        // hold the map or queue lock when calling into the host.
+        std::recursive_mutex gate;
+        bool retired = false;
+        std::stop_source completion;
+        std::stop_source syntax;
         TuArgs cachedArgs;
     };
 
@@ -64,8 +73,9 @@ private:
         bool isDirectPopup = false;
         HWND targetHwnd = nullptr;
         LRESULT expectedPos = 0;
+        LRESULT document = 0;
         std::vector<UnsavedFileCopy> unsaved;
-        std::shared_ptr<std::atomic<bool>> doneFlag;
+        std::stop_token cancel;
     };
 
     struct SyntaxTask {
@@ -73,6 +83,11 @@ private:
         TuArgs args;
         std::string uri;
         bool needReparse = false;
+        std::stop_token cancel;
+        int32_t version = 0;
+        bool wasAcp = false;
+        std::string raw;
+        std::chrono::steady_clock::time_point deadline;
         std::vector<UnsavedFileCopy> unsaved;
     };
 
@@ -93,20 +108,22 @@ private:
                           bool& outTargetWasAcp,
                           int32_t& outTargetVersion);
 
-    void CompletionWorkerLoop();
+    void Enqueue(std::function<void()> run, std::stop_token cancel = {});
+    void WorkerLoop();
+    void Retire(const std::wstring& key, bool byProject);
+    void DeliverDiagnostics();
+    void QueueCompletion(const std::shared_ptr<CompletionTask>& task);
     void RunCompletionTask(CompletionTask& task);
-    void SyntaxWorkerLoop();
-    void RunSyntaxTask(SyntaxTask& task);
+    void RunSyntaxTask(const std::shared_ptr<SyntaxTask>& task);
     void ScheduleDirectScintillaCompletion(DirectCompletionRequest&& req);
-    std::shared_ptr<TuSession> FindTuForHwnd(HWND hwnd);
+    std::shared_ptr<TuSession> FindTuForHwnd(HWND hwnd, LRESULT document);
 
     HMODULE selfModule_ = nullptr;
 
     mutable std::mutex stateMu_;
-    std::mutex sessionMu_;
     bool initialized_ = false;
     std::shared_ptr<IKeilAbiAdapter> adapter_;
-    std::atomic<bool> stopWorkers_{ false };
+    std::atomic<bool> stopWorkers_{ true };
     std::atomic<bool> hasAnyTu_{ false };
 
     ClangdClient client_;
@@ -114,17 +131,25 @@ private:
     std::mutex tuMu_;
     std::map<std::wstring, std::shared_ptr<TuSession>> ccMap_;
     std::map<std::wstring, std::shared_ptr<TuSession>> syntaxMap_;
-    std::map<HWND, std::wstring> hwndToKey_;
+    struct EditorBinding {
+        std::wstring key;
+        LRESULT document;
+    };
+    std::map<HWND, EditorBinding> hwndToKey_;
 
-    std::mutex ccQueueMu_;
-    std::condition_variable ccQueueCv_;
-    std::shared_ptr<CompletionTask> pendingCcTask_;
-    std::thread ccThread_;
-
-    std::mutex synQueueMu_;
-    std::condition_variable synQueueCv_;
-    std::map<std::wstring, std::shared_ptr<SyntaxTask>> pendingSynTasks_;
-    std::thread synThread_;
+    // All session changes, document syncs and queries run in FIFO order. Syntax
+    // waits are asynchronous, so a slow parse cannot hold up the next keystroke.
+    struct Work {
+        std::function<void()> run;
+        std::stop_token cancel;
+    };
+    std::mutex queueMu_;
+    std::condition_variable queueCv_;
+    std::deque<Work> queue_;
+    bool diagnosticsReady_ = false;
+    std::thread worker_;
+    std::wstring activeProject_;
+    std::map<std::string, std::shared_ptr<SyntaxTask>> awaiting_;
 };
 
 } // namespace fk

@@ -615,7 +615,25 @@ std::vector<std::string> ConfigManager::BuildClangdArgs(
 
 void ConfigManager::RegisterProjectFiles(const std::wstring& prjPathW, const std::vector<std::wstring>& filesW) {
     std::lock_guard<std::mutex> lk(cdbMu_);
-    prjFiles_[CanonicalKeyWide(prjPathW)] = filesW;
+    const auto key = CanonicalKeyWide(prjPathW);
+    auto& files = prjFiles_[key];
+    if (files != filesW) {
+        files = filesW;
+        cdbByPrj_.erase(key);
+    }
+}
+
+void ConfigManager::CloseProject(const std::wstring& prjPathW) {
+    const auto key = CanonicalKeyWide(prjPathW);
+    std::lock_guard<std::mutex> lk(cdbMu_);
+    prjFiles_.erase(key);
+    cdbByPrj_.erase(key);
+}
+
+void ConfigManager::ClearProjects() {
+    std::lock_guard<std::mutex> lk(cdbMu_);
+    prjFiles_.clear();
+    cdbByPrj_.clear();
 }
 
 std::wstring ConfigManager::EnsureCompileCommandsDir(

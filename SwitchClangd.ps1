@@ -50,7 +50,12 @@ $uv4Exe = Join-Path $KeilRoot 'UV4\UV4.exe'
 $uv4Version = (Get-Item -LiteralPath $uv4Exe).VersionInfo.FileVersion
 
 $srcDir = Join-Path $PSScriptRoot 'native\FastKeil.ClangdBridge'
-$manifestPath = Join-Path $srcDir 'keil-manifest.json'
+$repoManifestPath = Join-Path $srcDir 'keil-manifest.json'
+$localManifestPath = Join-Path $PSScriptRoot 'keil-manifest.json'
+$localDllPath = Join-Path $PSScriptRoot 'FastKeil.ClangdBridge.dll'
+
+$isReleaseLayout = (Test-Path -LiteralPath $localManifestPath) -and -not (Test-Path -LiteralPath $repoManifestPath)
+$manifestPath = if ($isReleaseLayout) { $localManifestPath } else { $repoManifestPath }
 if (-not (Test-Path -LiteralPath $manifestPath)) {
     throw "Manifest not found: $manifestPath"
 }
@@ -134,24 +139,28 @@ if ($Mode -eq 'Restore') {
     return
 }
 
-$buildDir = Join-Path $srcDir 'build'
-$builtDll = Join-Path $buildDir 'FastKeil.ClangdBridge.dll'
+if ($isReleaseLayout) {
+    $builtDll = $localDllPath
+} else {
+    $buildDir = Join-Path $srcDir 'build'
+    $builtDll = Join-Path $buildDir 'FastKeil.ClangdBridge.dll'
 
-if (-not $SkipBuild) {
-    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-    if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere.exe not found.' }
-    $vsPath = & $vswhere -latest -products * -property installationPath
-    $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat'
-    if (-not (Test-Path -LiteralPath $vcvars)) { throw "vcvarsall.bat not found at $vcvars" }
+    if (-not $SkipBuild) {
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere.exe not found.' }
+        $vsPath = & $vswhere -latest -products * -property installationPath
+        $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat'
+        if (-not (Test-Path -LiteralPath $vcvars)) { throw "vcvarsall.bat not found at $vcvars" }
 
-    $cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
-    if (-not $cmake) { throw 'cmake not found on PATH.' }
-    $ninja = (Get-Command ninja -ErrorAction SilentlyContinue).Source
-    if (-not $ninja) { throw 'ninja not found on PATH.' }
+        $cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
+        if (-not $cmake) { throw 'cmake not found on PATH.' }
+        $ninja = (Get-Command ninja -ErrorAction SilentlyContinue).Source
+        if (-not $ninja) { throw 'ninja not found on PATH.' }
 
-    $cmdLine = "call `"$vcvars`" amd64_x86 >nul && `"$cmake`" -S `"$srcDir`" -B `"$buildDir`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$ninja`" -DCMAKE_BUILD_TYPE=Release && `"$cmake`" --build `"$buildDir`" --config Release"
-    cmd /c $cmdLine
-    if ($LASTEXITCODE -ne 0) { throw 'Native x86 build failed.' }
+        $cmdLine = "call `"$vcvars`" amd64_x86 >nul && `"$cmake`" -S `"$srcDir`" -B `"$buildDir`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$ninja`" -DCMAKE_BUILD_TYPE=Release && `"$cmake`" --build `"$buildDir`" --config Release"
+        cmd /c $cmdLine
+        if ($LASTEXITCODE -ne 0) { throw 'Native x86 build failed.' }
+    }
 }
 
 if (-not (Test-Path -LiteralPath $builtDll)) { throw "Built DLL not found: $builtDll" }
@@ -159,9 +168,11 @@ if ((Get-Item -LiteralPath $builtDll).VersionInfo.ProductName -ne 'FastKeil') {
     throw 'Built DLL ProductName mismatch.'
 }
 
-$artifactsDir = Join-Path $PSScriptRoot 'artifacts'
-New-Item -ItemType Directory -Force -Path $artifactsDir | Out-Null
-Copy-Item -LiteralPath $builtDll -Destination (Join-Path $artifactsDir 'FastKeil.ClangdBridge.dll') -Force
+if (-not $isReleaseLayout) {
+    $artifactsDir = Join-Path $PSScriptRoot 'artifacts'
+    New-Item -ItemType Directory -Force -Path $artifactsDir | Out-Null
+    Copy-Item -LiteralPath $builtDll -Destination (Join-Path $artifactsDir 'FastKeil.ClangdBridge.dll') -Force
+}
 
 foreach ($t in $present) {
     $stage = Join-Path (Split-Path $t.Target) ("FastKeilBridge-" + [guid]::NewGuid() + ".dll")
@@ -176,4 +187,42 @@ foreach ($t in $present) {
     } finally {
         if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force }
     }
+}
+
+function Find-ClangdExecutable {
+    $dataDir = Join-Path $env:LOCALAPPDATA 'FastKeil'
+    $iniPath = Join-Path $dataDir 'clangd-bridge.ini'
+    if (Test-Path -LiteralPath $iniPath) {
+        foreach ($line in (Get-Content -LiteralPath $iniPath -ErrorAction SilentlyContinue)) {
+            if ($line -match '^\s*clangd_path\s*=\s*(.+?)\s*$') {
+                $p = $Matches[1].Trim('"')
+                if ($p -and (Test-Path -LiteralPath $p)) { return $p }
+            }
+        }
+    }
+    if ($env:FASTKEIL_CLANGD_PATH -and (Test-Path -LiteralPath $env:FASTKEIL_CLANGD_PATH)) {
+        return $env:FASTKEIL_CLANGD_PATH
+    }
+    $candidates = @(
+        (Join-Path $dataDir 'clangd\clangd.exe'),
+        (Join-Path $dataDir 'clangd\bin\clangd.exe'),
+        'C:\msys64\ucrt64\bin\clangd.exe',
+        'C:\msys64\mingw64\bin\clangd.exe',
+        'C:\Program Files\LLVM\bin\clangd.exe',
+        'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clangd.exe',
+        'C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin\clangd.exe'
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) { return $c }
+    }
+    $inPath = Get-Command clangd.exe -ErrorAction SilentlyContinue
+    if ($inPath) { return $inPath.Source }
+    return $null
+}
+
+$detectedClangd = Find-ClangdExecutable
+if ($detectedClangd) {
+    Write-Output "Detected clangd: $detectedClangd"
+} else {
+    Write-Warning "clangd.exe not found yet. Download clangd (https://github.com/clangd/clangd/releases) and extract it to '$env:LOCALAPPDATA\FastKeil\clangd\' (so bin\clangd.exe exists), or install LLVM and add clangd.exe to PATH."
 }

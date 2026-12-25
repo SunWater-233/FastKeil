@@ -6,6 +6,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <stop_token>
 #include <string_view>
 #include <unordered_set>
 
@@ -19,6 +20,7 @@ struct ExpandedSnippet {
 struct DirectCompletionRequest {
     HWND hwnd = nullptr;
     LRESULT caretPos = 0;
+    LRESULT document = 0;
     uint32_t line1 = 0;
     uint32_t col1 = 0;
     char listSeparator = ' ';
@@ -59,10 +61,12 @@ public:
     void DetachOnExit();
 
     // Thread-safe: called from completion worker to open Scintilla AutoC popup on the UI thread.
-    void PostDirectPopup(HWND hwnd, LRESULT expectedPos, size_t wordLen, std::string list);
+    void PostDirectPopup(HWND hwnd, LRESULT document, LRESULT expectedPos, std::string prefix, std::string list,
+                         std::stop_token cancel);
 
     // Thread-safe: record callable symbol names from the latest clangd completion response.
-    void UpdateCallableCompletions(HWND hwnd, std::unordered_set<std::string> symbols);
+    void UpdateCallableCompletions(HWND hwnd, std::unordered_set<std::string> symbols,
+                                   std::stop_token cancel = {});
 
 private:
     EditorAssist() = default;
@@ -98,15 +102,24 @@ private:
     struct PendingPopup {
         HWND hwnd = nullptr;
         LRESULT expectedPos = 0;
-        size_t wordLen = 0;
+        LRESULT document = 0;
+        std::string prefix;
+        std::stop_token cancel;
         std::string list;
     };
     std::mutex popupMu_;
     PendingPopup pendingPopup_;
 
     std::mutex callableMu_;
-    std::map<HWND, std::unordered_set<std::string>> callableByHwnd_;
-    std::unordered_set<std::string> fallbackCallables_;
+    struct Callables {
+        std::unordered_set<std::string> symbols;
+        std::stop_token cancel;
+        bool Contains(const std::string& word) const {
+            return !cancel.stop_requested() && symbols.contains(word);
+        }
+    };
+    std::map<HWND, Callables> callableByHwnd_;
+    Callables fallbackCallables_;
     HWND lastCallableHwnd_ = nullptr;
 
     struct PendingPostAutoC {

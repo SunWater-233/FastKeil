@@ -1,0 +1,2 @@
+#pragma once
+inline constexpr char kKeilManifest[] = R"manifest(@KEIL_MANIFEST@)manifest";

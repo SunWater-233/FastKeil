@@ -63,6 +63,9 @@ public:
         const std::vector<std::string>& argsUtf8,
         bool& changed);
 
+    void CloseProject(const std::wstring& prjPathW);
+    void ClearProjects();
+
     // Register extra project source files (from openPrj/populatePrj)
     void RegisterProjectFiles(const std::wstring& prjPathW, const std::vector<std::wstring>& filesW);
 

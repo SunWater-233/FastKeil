@@ -59,31 +59,69 @@ target_link_libraries(FastKeil.ClangdBridge.Core PUBLIC
 # ---------------------------------------------------------------------------
 # Layer 2: Keil ABI Adapter & DLL Exports (shared library)
 # ---------------------------------------------------------------------------
-add_library(FastKeil.ClangdBridge SHARED
+# Keep the original index provider allowlist in sync with SwitchClangd.ps1.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/keil-manifest.json")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/keil-manifest.json" KEIL_MANIFEST)
+configure_file(src/abi/manifest.h.in generated/manifest.h @ONLY)
+
+add_library(keil_abi STATIC
     src/abi/keil_version.cpp
     src/abi/abi_v543.cpp
+    src/abi/index_provider.cpp
+)
+target_include_directories(keil_abi PUBLIC src/abi)
+target_link_libraries(keil_abi PUBLIC FastKeil.ClangdBridge.Core version crypt32)
+
+add_library(FastKeil.ClangdBridge SHARED
     src/abi/exports.cpp
     src/version.rc
     FastKeil.ClangdBridge.def
 )
 
-target_include_directories(FastKeil.ClangdBridge PRIVATE src/abi)
-target_link_libraries(FastKeil.ClangdBridge PRIVATE
-    FastKeil.ClangdBridge.Core
-    version
-)
+target_include_directories(FastKeil.ClangdBridge PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(FastKeil.ClangdBridge PRIVATE keil_abi)
 
-# ---------------------------------------------------------------------------
-# Unit & End-to-End Integration Tests
-# ---------------------------------------------------------------------------
-add_executable(bridge_test
-    tests/bridge_test.cpp
-    src/abi/keil_version.cpp
-    src/abi/abi_v543.cpp
-)
-target_include_directories(bridge_test PRIVATE src/abi)
-target_link_libraries(bridge_test PRIVATE
-    FastKeil.ClangdBridge.Core
-    version
-)
+include(CTest)
+if(NOT BUILD_TESTING)
+    return()
+endif()
+
+add_executable(bridge_test tests/bridge_test.cpp)
+target_link_libraries(bridge_test PRIVATE keil_abi)
 add_dependencies(bridge_test FastKeil.ClangdBridge)
+
+add_executable(bridge_regression tests/regression_test.cpp)
+target_include_directories(bridge_regression PRIVATE src/abi)
+target_link_libraries(bridge_regression PRIVATE FastKeil.ClangdBridge.Core)
+add_dependencies(bridge_regression FastKeil.ClangdBridge)
+foreach(test IN ITEMS bridge_test bridge_regression)
+    set(scratch "${CMAKE_CURRENT_BINARY_DIR}/scratch/${test}")
+    file(MAKE_DIRECTORY "${scratch}")
+    add_test(NAME ${test} COMMAND ${test})
+    set_tests_properties(${test} PROPERTIES TIMEOUT 60 WORKING_DIRECTORY "${scratch}"
+        ENVIRONMENT "LOCALAPPDATA=${scratch};TEMP=${scratch};TMP=${scratch};FASTKEIL_KEIL_ABI=auto")
+endforeach()
+
+# Exercise the production forwarding path in isolation. The mock's hash and both
+# DLLs live in a separate test directory, never in the deployable bridge.
+set(fixture "${CMAKE_CURRENT_BINARY_DIR}/index-fixture")
+add_library(index_mock SHARED tests/index_fixture.cpp)
+set_target_properties(index_mock PROPERTIES OUTPUT_NAME "UVAC.Original" RUNTIME_OUTPUT_DIRECTORY "${fixture}")
+set(header "${fixture}/$<CONFIG>/manifest.h")
+add_custom_command(OUTPUT "${header}"
+    COMMAND "${CMAKE_COMMAND}" "-DPROVIDER=$<TARGET_FILE:index_mock>" "-DHEADER=${header}"
+            "-DTEMPLATE=${CMAKE_CURRENT_SOURCE_DIR}/src/abi/manifest.h.in"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixture_manifest.cmake"
+    DEPENDS index_mock tests/fixture_manifest.cmake src/abi/manifest.h.in VERBATIM)
+add_library(index_bridge SHARED src/abi/exports.cpp FastKeil.ClangdBridge.def "${header}")
+target_include_directories(index_bridge PRIVATE "${fixture}/$<CONFIG>")
+target_link_libraries(index_bridge PRIVATE keil_abi)
+set_target_properties(index_bridge PROPERTIES OUTPUT_NAME "UVAC" RUNTIME_OUTPUT_DIRECTORY "${fixture}")
+add_executable(index_test tests/index_test.cpp)
+target_link_libraries(index_test PRIVATE index_bridge)
+set_target_properties(index_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${fixture}")
+add_test(NAME index_forward COMMAND index_test)
+add_test(NAME index_reject COMMAND index_test reject)
+set_tests_properties(index_forward index_reject PROPERTIES TIMEOUT 30
+    ENVIRONMENT "LOCALAPPDATA=${fixture};FASTKEIL_KEIL_ABI=auto")
+set_property(TEST index_reject APPEND PROPERTY ENVIRONMENT "FASTKEIL_KEIL_ABI=v533")

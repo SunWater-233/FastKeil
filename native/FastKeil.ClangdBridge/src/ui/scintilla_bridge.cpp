@@ -1,4 +1,5 @@
 #include "scintilla_bridge.h"
+#include "encoding.h"
 
 #include <algorithm>
 #include <cctype>
@@ -32,6 +33,7 @@ constexpr UINT SCI_GETTEXTLENGTH        = 2183;
 constexpr UINT SCI_SETTARGETSTART       = 2190;
 constexpr UINT SCI_SETTARGETEND         = 2192;
 constexpr UINT SCI_REPLACETARGET        = 2194;
+constexpr UINT SCI_GETDOCPOINTER        = 2357;
 constexpr UINT SCI_AUTOCGETCURRENTTEXT  = 2610;
 constexpr UINT SCI_GETLEXER             = 4002;
 constexpr UINT SCI_GETLEXERLANGUAGE     = 4012;
@@ -104,6 +106,10 @@ bool HasSelection(HWND hwnd) {
 
 LRESULT GetCurrentPos(HWND hwnd) {
     return SendMessageA(hwnd, SCI_GETCURRENTPOS, 0, 0);
+}
+
+LRESULT GetDocumentPointer(HWND hwnd) {
+    return SendMessageA(hwnd, SCI_GETDOCPOINTER, 0, 0);
 }
 
 LRESULT GetLineFromPos(HWND hwnd, LRESULT pos) {
@@ -186,6 +192,28 @@ std::wstring ReadWindowTitle(HWND hwnd) {
         }
     }
     return {};
+}
+
+std::wstring ResolveEditorKey(const std::wstring& title, const std::wstring& boundKey,
+                              const std::vector<std::wstring>& keys) {
+    auto known = [&](const auto& path) { return std::find(keys.begin(), keys.end(), path) != keys.end(); };
+    if (title.empty()) return known(boundKey) ? boundKey : L"";
+    if (title.find_first_of(L"\\/") != std::wstring::npos) {
+        auto path = CanonicalKeyWide(title);
+        return known(path) ? path : L"";
+    }
+    auto matches = [&](const auto& key) {
+        auto start = key.find_last_of(L"\\/") + 1;
+        return _wcsicmp(key.c_str() + start, title.c_str()) == 0;
+    };
+    if (known(boundKey) && matches(boundKey)) return boundKey;
+    std::wstring match;
+    for (const auto& key : keys) {
+        if (!matches(key)) continue;
+        if (!match.empty() && match != key) return {};
+        match = key;
+    }
+    return match;
 }
 
 bool IsAutoCActive(HWND hwnd) {
