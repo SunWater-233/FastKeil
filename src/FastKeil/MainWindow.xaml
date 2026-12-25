@@ -1,6 +1,6 @@
 <Window x:Class="FastKeil.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:local="clr-namespace:FastKeil" xmlns:core="clr-namespace:FastKeil.Core;assembly=FastKeil.Core"
- xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="FastKeil  ·  Pack Manager"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="FastKeil  ·  Pack Installer"
  Width="1240" Height="780" MinWidth="1020" MinHeight="660" WindowStartupLocation="CenterScreen"
  Background="#F2F5F8" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13" Foreground="{StaticResource Ink}"
  UseLayoutRounding="True" TextOptions.TextFormattingMode="Display"

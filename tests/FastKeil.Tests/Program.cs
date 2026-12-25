@@ -167,6 +167,46 @@ try
     }
     try { Transfers.VerifyLocalPack(badZip); throw new Exception("traversal accepted"); }
     catch (InvalidDataException) { Check(true, "reject local .pack with path traversal"); }
+    // Keil UV4 command-line launch argument parsing & resolution tests
+    var uvInstall = LaunchRequest.Parse(["--caller-hwnd", "0x001A0B2C", "--install-packs", "{Test:Pack0:2.0.0}{Test:Pack1:}"]);
+    Check(!uvInstall.ForwardToOriginal && uvInstall.CallerHwnds.SequenceEqual([0x001A0B2C]) &&
+        uvInstall.InstallPacks.Length == 2 &&
+        uvInstall.InstallPacks[0] == new PackRequest("Test", "Pack0", "2.0.0", "Test:Pack0:2.0.0") &&
+        uvInstall.InstallPacks[1] == new PackRequest("Test", "Pack1", "", "Test:Pack1:"), "parse UV4 --caller-hwnd and --install-packs");
+    var uvQuery = LaunchRequest.Parse(["--caller-hwnd", "4528264", "--query-dfps", "{STM32F103C8:STMicroelectronics}"]);
+    Check(!uvQuery.ForwardToOriginal && uvQuery.CallerHwnds.SequenceEqual([4528264]) &&
+        uvQuery.QueryDfps.Length == 1 && uvQuery.QueryDfps[0].Token == "STM32F103C8:STMicroelectronics", "parse real UV4 --query-dfps args");
+    // Keil shared-memory ring buffer protocol binary layout tests
+    byte[] shm = new byte[KeilSharedMemory.TotalSize];
+    System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(shm.AsSpan(0x0C, 4), KeilSharedMemory.DefaultCapacity);
+    KeilSharedMemory.SetBusy(shm, true, 0x123456);
+    Check(System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(0x04, 4)) == 0x123456 &&
+        (System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(0x08, 4)) & 1) == 1, "shared memory busy flag and hwnd");
+    Check(KeilSharedMemory.TryEnqueue(shm, KeilExtReqType.QueryDfp, true, "STM32F103C8:STMicroelectronics", "Keil::STM32F1xx_DFP@2.4.1"), "enqueue QueryDfp entry");
+    int e0 = KeilSharedMemory.HeaderSize;
+    string reqId = Encoding.UTF8.GetString(shm.AsSpan(e0 + 0x08, 256)).TrimEnd('\0');
+    string payload = Encoding.UTF8.GetString(shm.AsSpan(e0 + 0x208, 256)).TrimEnd('\0');
+    Check(System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(0x10, 4)) == 1 &&
+        System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(0x14, 4)) == 1 &&
+        System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(e0, 4)) == (uint)KeilExtReqType.QueryDfp &&
+        System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(e0 + 0x04, 4)) == 0 &&
+        reqId == "STM32F103C8:STMicroelectronics" && payload == "Keil::STM32F1xx_DFP@2.4.1", "shared memory entry binary offsets match UV4");
+    KeilSharedMemory.SetBusy(shm, false, 0);
+    Check((System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(0x08, 4)) & 1) == 0, "shared memory clears busy flag");
+    var (resolvedPacks, missingPacks) = LaunchRequest.ResolvePacks(complete, service,
+        [new("Test", "Pack0", "2.0.0"), new("Unknown", "NoSuchPack", "1.0.0")], default);
+    Check(resolvedPacks.Length == 1 && resolvedPacks[0].Entry.Id == "Test.Pack0" &&
+        missingPacks.Length == 1 && missingPacks[0].Id == "Unknown.NoSuchPack", "resolve requested packs and detect missing");
+    var uvSelect = LaunchRequest.Parse(["--select-device", "{Vendor:1:TEST1234}"]);
+    var (term1, chips1, packs1) = LaunchRequest.ResolveDevice(complete, uvSelect.SelectDevices[0]);
+    var uvSelectRev = LaunchRequest.Parse(["--select-device", "{TEST1234:Vendor:1}"]);
+    var (term2, chips2, packs2) = LaunchRequest.ResolveDevice(complete, uvSelectRev.SelectDevices[0]);
+    Check(!uvSelect.ForwardToOriginal && term1 == "TEST1234" && chips1.Length == 5 && packs1.Length == 5 &&
+        term2 == "TEST1234" && chips2.Length == 5 && packs2.Length == 5, "parse and resolve UV4 --select-device in either field order");
+    var helpReq = LaunchRequest.Parse(["--help"]);
+    Check(helpReq.ForwardToOriginal, "--help forwards to original PackInstaller");
+    var localArgReq = LaunchRequest.Parse([renamedPack]);
+    Check(!localArgReq.ForwardToOriginal && localArgReq.LocalPacks.SequenceEqual([renamedPack]), "positional .pack arg handled natively");
     handler.Peak = 0;
     handler.Respond = name => Zip(name.Split('.')[1]);
     await service.Fetch(complete.Packs, 3, false, log, default);

@@ -5,6 +5,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Threading;
 using FastKeil.Core;
 using Microsoft.Win32;
@@ -35,18 +36,24 @@ public partial class MainWindow : Window
     readonly Dictionary<string, int> positions = new();
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(120) };
     readonly Inbox inbox = new();
+    readonly Queue<LaunchRequest> pendingRequests = new();
+    bool initialized, processingRequests;
+    int lastRunStatus;
+    nint WindowHandle => new WindowInteropHelper(this).Handle;
     sealed class Inbox : IProgress<Job>
     {
         public readonly ConcurrentQueue<Job> Items = new();
         public void Report(Job value) => Items.Enqueue(value);
     }
 
-    public MainWindow(IPackService service, string original, string folder, string packRoot, string uvExe, SettingsStore settings)
+    public MainWindow(IPackService service, string original, string folder, string packRoot, string uvExe,
+        SettingsStore settings, LaunchRequest? initialRequest = null)
     {
         this.packRoot = packRoot;
         this.uvExe = uvExe;
         this.settings = settings;
         this.service = service; this.original = original; this.folder = folder;
+        if (initialRequest is { HasAction: true }) pendingRequests.Enqueue(initialRequest);
         InitializeComponent();
         UpdateSettingsIndicator();
         Jobs.ItemsSource = log;
@@ -58,7 +65,13 @@ public partial class MainWindow : Window
         Chips.SelectedItemChanged += (_, _) => { if (!binding) ShowMatches(); };
         Packs.SelectionChanged += (_, _) => { if (!binding) Details(); };
         InitExamples();
-        Loaded += async (_, _) => { Search.Focus(); await Run("正在读取本地索引", null); };
+        Loaded += async (_, _) =>
+        {
+            Search.Focus();
+            await Run("正在读取本地索引", null);
+            initialized = true;
+            await DrainLaunchRequests();
+        };
         Closing += (_, e) =>
         {
             if (batch != null) { e.Cancel = true; Cancel(this, new()); }
@@ -385,8 +398,11 @@ public partial class MainWindow : Window
             timer.Stop(); Flush();
             for (int i = 0; i < log.Count; i++) if (log[i].State is "正在检查" or "下载中") log[i] = log[i] with { State = result };
             int errors = log.Count(x => x.Failed);
+            lastRunStatus = result == "已取消" ? 1 : errors > 0 || result is "任务失败" or "读取失败" ? 2 : 0;
             Status.Text = result + (errors > 0 ? $"   ·   {errors} 项异常，请查看任务记录" : "");
             batch = null; SetControls();
+            if (initialized && pendingRequests.Count > 0 && !processingRequests)
+                _ = Dispatcher.BeginInvoke(() => _ = DrainLaunchRequests());
         }
     }
     void Cancel(object sender, RoutedEventArgs e)
@@ -550,5 +566,247 @@ public partial class MainWindow : Window
     {
         if (!Ready || sender is not Button { DataContext: Job { CanRetry: true, Retry: { } target } job }) return;
         await Run("正在重试 " + job.Name, (workers, ct) => service.Retry([target], state, workers, inbox, ct));
+    }
+    void BringToFront()
+    {
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
+    }
+    public void EnqueueLaunchRequest(LaunchRequest request)
+    {
+        if (request.QueryDfps.Length == 0) BringToFront();
+        if (request.HasAction) pendingRequests.Enqueue(request);
+        if (initialized && batch == null && !processingRequests)
+            _ = DrainLaunchRequests();
+    }
+    async Task DrainLaunchRequests()
+    {
+        if (processingRequests) return;
+        processingRequests = true;
+        try
+        {
+            while (pendingRequests.Count > 0 && batch == null)
+            {
+                var req = pendingRequests.Dequeue();
+                await HandleLaunchRequest(req);
+            }
+        }
+        finally
+        {
+            processingRequests = false;
+        }
+    }
+    async Task HandleLaunchRequest(LaunchRequest req)
+    {
+        bool hasCallers = req.CallerHwnds.Length > 0;
+        if (hasCallers) KeilBridge.SetCallerBusy(req.CallerHwnds, true, WindowHandle);
+
+        if (req.QueryDfps.Length > 0)
+        {
+            DeviceMode.IsChecked = true;
+            PackMode.IsChecked = true;
+            Filter.SelectedIndex = 0;
+
+            bool anyFound = false;
+            bool synced = false;
+            string firstSearch = "";
+            foreach (var dev in req.QueryDfps)
+            {
+                var (term, _, packs) = LaunchRequest.ResolveDevice(state, dev);
+                if (packs.Length == 0 && !synced)
+                {
+                    synced = true;
+                    Status.Text = "本地索引未匹配到目标芯片，正在同步索引…";
+                    await Run("同步增量索引以查找设备支持包", (workers, ct) => service.Refresh(state, workers, inbox, ct));
+                    (term, _, packs) = LaunchRequest.ResolveDevice(state, dev);
+                }
+                if (firstSearch.Length == 0 && term.Length > 0) firstSearch = term;
+
+                var ordered = packs.OrderBy(p => p.Entry.Deprecated).ThenBy(p => p.Entry.Id, StringComparer.OrdinalIgnoreCase).ToArray();
+                if (ordered.Length > 0)
+                {
+                    anyFound = true;
+                    foreach (var p in ordered)
+                        KeilBridge.SendEntryResult(req.CallerHwnds, KeilExtReqType.QueryDfp, true, dev.Token, KeilSharedMemory.FormatPackResult(p));
+                }
+                else
+                {
+                    KeilBridge.SendEntryResult(req.CallerHwnds, KeilExtReqType.QueryDfp, false, dev.Token, "");
+                }
+            }
+            if (firstSearch.Length > 0) Search.Text = firstSearch;
+            Status.Text = anyFound ? "已向 µVision 返回匹配的设备支持包信息" : "未在索引中找到匹配的设备支持包";
+            if (hasCallers) KeilBridge.NotifyDone(req.CallerHwnds, anyFound ? 0 : 2);
+            return;
+        }
+
+        BringToFront();
+        if (req.LocalPacks.Length > 0)
+        {
+            await InstallLocalFiles(req.LocalPacks);
+            if (hasCallers) KeilBridge.NotifyDone(req.CallerHwnds, lastRunStatus);
+        }
+        if (req.CheckUpdates)
+        {
+            await Run("同步增量索引", (workers, ct) => service.Refresh(state, workers, inbox, ct));
+        }
+        if (req.InstallPacks.Length > 0)
+        {
+            DeviceMode.IsChecked = true;
+            PackMode.IsChecked = true;
+            Filter.SelectedIndex = 0;
+
+            var (resolved, missing) = await Task.Run(() => LaunchRequest.ResolvePacks(state, service, req.InstallPacks, CancellationToken.None));
+            if (missing.Length > 0)
+            {
+                Status.Text = "本地索引中未找到请求的软件包，正在自动同步索引…";
+                await Run("同步增量索引以查找缺失软件包", (workers, ct) => service.Refresh(state, workers, inbox, ct));
+                (resolved, missing) = await Task.Run(() => LaunchRequest.ResolvePacks(state, service, req.InstallPacks, CancellationToken.None));
+            }
+
+            if (resolved.Length == 1) Search.Text = resolved[0].Entry.Id;
+            else if (req.InstallPacks.Length == 1) Search.Text = req.InstallPacks[0].Id;
+
+            int finalStatus = 0;
+            var toInstall = resolved.Where(p => p.CanInstall).ToArray();
+            if (toInstall.Length > 0)
+            {
+                string listText = string.Join("\n", toInstall.Take(8).Select(p => $"{p.Entry.Id}   {p.Version}")) +
+                    (toInstall.Length > 8 ? $"\n…共 {toInstall.Length} 项" : "");
+                string missingNote = missing.Length > 0
+                    ? "\n\n以下软件包未在在线索引中找到：\n" + string.Join("\n", missing.Select(m => m.Id))
+                    : "";
+                if (MessageBox.Show(this, $"µVision 请求安装以下缺失的软件包：\n\n{listText}{missingNote}\n\n是否立即下载并安装？（如有许可或依赖将在安装前单独确认）",
+                    "FastKeil · 安装缺失软件包", MessageBoxButton.OKCancel) == MessageBoxResult.OK)
+                {
+                    foreach (var p in toInstall) chosen[p.Entry.Id] = p.Version;
+                    await Run($"正在安装 µVision 请求的 {toInstall.Length} 个软件包",
+                        (workers, ct) => service.Fetch(toInstall, workers, true, inbox, ct));
+                    finalStatus = lastRunStatus;
+                }
+                else
+                {
+                    Status.Text = "已取消自动安装，可在列表中手动选择版本安装";
+                    finalStatus = 1;
+                }
+            }
+            else if (missing.Length > 0)
+            {
+                string ids = string.Join("、", missing.Select(m => m.Id));
+                Status.Text = "未在在线索引中找到请求的软件包：" + ids;
+                MessageBox.Show(this, $"未能在线上索引中找到以下软件包：\n\n{string.Join("\n", missing.Select(m => m.Id))}\n\n如果这是私有或离线软件包，可直接将 .pack 文件拖入 FastKeil 窗口安装。",
+                    "FastKeil", MessageBoxButton.OK, MessageBoxImage.Information);
+                finalStatus = 2;
+            }
+            else
+            {
+                Status.Text = "µVision 请求的软件包均已安装";
+            }
+
+            if (hasCallers)
+            {
+                var latestById = state.Packs.ToDictionary(p => p.Entry.Id, StringComparer.OrdinalIgnoreCase);
+                foreach (var packReq in req.InstallPacks)
+                {
+                    bool ok = latestById.TryGetValue(packReq.Id, out var found) &&
+                        (packReq.Version.Length > 0 && History.ValidVersion(packReq.Version)
+                            ? found.Local.Contains(packReq.Version)
+                            : found.Local.Length > 0);
+                    string payload = found != null
+                        ? KeilSharedMemory.FormatPackResult(found with
+                        {
+                            Entry = found.Entry with
+                            {
+                                Version = packReq.Version.Length > 0 ? packReq.Version :
+                                    (found.Local.FirstOrDefault() ?? found.Version)
+                            }
+                        })
+                        : $"{packReq.Vendor}::{packReq.Name}";
+                    KeilBridge.SendEntryResult(req.CallerHwnds, KeilExtReqType.InstallPack, ok, packReq.Token, payload);
+                }
+                KeilBridge.NotifyDone(req.CallerHwnds, finalStatus);
+            }
+            return;
+        }
+        if (req.InstallDfps.Length > 0)
+        {
+            DeviceMode.IsChecked = true;
+            PackMode.IsChecked = true;
+            Filter.SelectedIndex = 0;
+
+            var matchedByReq = new List<(DeviceRequest Req, Package[] Packs)>();
+            string firstSearch = "";
+            foreach (var dev in req.InstallDfps)
+            {
+                var (term, _, packs) = LaunchRequest.ResolveDevice(state, dev);
+                if (firstSearch.Length == 0 && term.Length > 0) firstSearch = term;
+                matchedByReq.Add((dev, packs));
+            }
+            if (firstSearch.Length > 0) Search.Text = firstSearch;
+            var toInstall = matchedByReq.SelectMany(x => x.Packs)
+                .DistinctBy(p => p.Entry.Id, StringComparer.OrdinalIgnoreCase)
+                .Where(p => p.CanInstall).ToArray();
+            int finalStatus = 0;
+            if (toInstall.Length > 0)
+            {
+                string listText = string.Join("\n", toInstall.Take(8).Select(p => $"{p.Entry.Id}   {p.Version}"));
+                if (MessageBox.Show(this, $"µVision 请求为目标芯片安装以下设备支持包 (DFP)：\n\n{listText}\n\n是否立即下载并安装？",
+                    "FastKeil · 安装设备支持包", MessageBoxButton.OKCancel) == MessageBoxResult.OK)
+                {
+                    foreach (var p in toInstall) chosen[p.Entry.Id] = p.Version;
+                    await Run($"正在安装 {toInstall.Length} 个设备支持包",
+                        (workers, ct) => service.Fetch(toInstall, workers, true, inbox, ct));
+                    finalStatus = lastRunStatus;
+                }
+                else
+                {
+                    finalStatus = 1;
+                }
+            }
+            if (hasCallers)
+            {
+                var latestById = state.Packs.ToDictionary(p => p.Entry.Id, StringComparer.OrdinalIgnoreCase);
+                foreach (var (dev, packs) in matchedByReq)
+                {
+                    var installed = packs.Select(p => latestById.GetValueOrDefault(p.Entry.Id))
+                        .Where(p => p is { Local.Length: > 0 }).ToArray();
+                    if (installed.Length > 0)
+                    {
+                        foreach (var p in installed)
+                            KeilBridge.SendEntryResult(req.CallerHwnds, KeilExtReqType.InstallDfp, true, dev.Token, KeilSharedMemory.FormatPackResult(p!));
+                    }
+                    else
+                    {
+                        KeilBridge.SendEntryResult(req.CallerHwnds, KeilExtReqType.InstallDfp, false, dev.Token, "");
+                        if (finalStatus == 0) finalStatus = 2;
+                    }
+                }
+                KeilBridge.NotifyDone(req.CallerHwnds, finalStatus);
+            }
+            return;
+        }
+        var targetDevice = req.SelectDevices.FirstOrDefault();
+        if (targetDevice != null)
+        {
+            DeviceMode.IsChecked = true;
+            PackMode.IsChecked = true;
+            Filter.SelectedIndex = 0;
+            var (term, chips, _) = LaunchRequest.ResolveDevice(state, targetDevice);
+            if (term.Length > 0)
+            {
+                Search.Text = term;
+                Status.Text = "已定位到 µVision 请求的芯片：" + term;
+            }
+            if (hasCallers)
+            {
+                KeilBridge.SendEntryResult(req.CallerHwnds, KeilExtReqType.SelectDevice, chips.Length > 0, targetDevice.Token, "");
+                KeilBridge.NotifyDone(req.CallerHwnds, chips.Length > 0 ? 0 : 2);
+            }
+            return;
+        }
+        if (hasCallers) KeilBridge.NotifyDone(req.CallerHwnds, 0);
     }
 }
