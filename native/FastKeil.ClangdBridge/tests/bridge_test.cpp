@@ -1,8 +1,11 @@
+#include "abi_adapter.h"
 #include "completion_service.h"
 #include "editor_assist.h"
 #include "encoding.h"
-#include "keil_abi.h"
+#include "keil_abi_v543.h"
+#include "keil_version.h"
 #include "mini_json.h"
+#include "scintilla_bridge.h"
 
 #include <windows.h>
 #include <atomic>
@@ -31,7 +34,7 @@ int32_t g_firstDiagLine = -1;
 int32_t g_firstDiagSev = -1;
 
 int __cdecl MockUvCallback(int msgId, void* param) {
-    auto* data = static_cast<fk::TUData*>(param);
+    auto* data = static_cast<fk::abi::v543::TUData*>(param);
     if (!data) return 0;
     WaitForSingleObject(data->hMutex, INFINITE);
     {
@@ -99,9 +102,9 @@ int main() {
 
     using InitDllFn = int(__cdecl*)(int, const char*, const char*, const char*);
     using FuncAvailFn = int(__cdecl*)(int);
-    using CreateTransUnitFn = fk::TUData*(__cdecl*)(int, const char*, const char*);
-    using GetCodeCompletionFn = const char*(__cdecl*)(const char*, const std::vector<fk::UvUnsavedFile>*);
-    using CheckSyntaxFn = void(__cdecl*)(const char*, const std::vector<fk::UvUnsavedFile>*);
+    using CreateTransUnitFn = fk::abi::v543::TUData*(__cdecl*)(int, const char*, const char*);
+    using GetCodeCompletionFn = const char*(__cdecl*)(const char*, const std::vector<fk::abi::v543::UvUnsavedFile>*);
+    using CheckSyntaxFn = void(__cdecl*)(const char*, const std::vector<fk::abi::v543::UvUnsavedFile>*);
     using RemoveFn = void(__cdecl*)(const char*);
 
     auto pInitDll = reinterpret_cast<InitDllFn>(GetProcAddress(dll, "InitDll"));
@@ -163,7 +166,7 @@ int main() {
     std::string defPacked = PackHex({ "STM32F407xx", "USE_HAL_DRIVER" });
 
     // --- TEST 1: Struct pointer completion in Chinese path + GBK buffer ---
-    fk::TUData* ccData = pCreateTU(2, mainPathAcp.c_str(), prjPathAcp.c_str());
+    fk::abi::v543::TUData* ccData = pCreateTU(2, mainPathAcp.c_str(), prjPathAcp.c_str());
     if (!ccData) {
         std::printf("FAIL: CreateTransUnit(CC) returned null\n");
         return 1;
@@ -182,7 +185,7 @@ int main() {
     ccData->defines = defPacked.c_str();
     ccData->includePaths = incPacked.c_str();
 
-    std::vector<fk::UvUnsavedFile> unsaved = {
+    std::vector<fk::abi::v543::UvUnsavedFile> unsaved = {
         { mainPathAcp.c_str(), mainAcpBuf.data(), static_cast<uint32_t>(mainAcpBuf.size()), 0, {} }
     };
 
@@ -223,7 +226,7 @@ int main() {
         "void test_func(GPIO_TypeDef* gpio) {\n"
         "    HAL_GPIO_WritePin(gpio, \n"
         "}\n";
-    std::vector<fk::UvUnsavedFile> unsavedCall = {
+    std::vector<fk::abi::v543::UvUnsavedFile> unsavedCall = {
         { mainPathAcp.c_str(), callUtf8.data(), static_cast<uint32_t>(callUtf8.size()), 0, {} }
     };
     ccData = pCreateTU(4, mainPathAcp.c_str(), prjPathAcp.c_str());
@@ -257,10 +260,10 @@ int main() {
         "void test_func(GPIO_TypeDef* gpio) {\n"
         "    int x = unknown_symbol_123;\n"
         "}\n";
-    std::vector<fk::UvUnsavedFile> unsavedBad = {
+    std::vector<fk::abi::v543::UvUnsavedFile> unsavedBad = {
         { mainPathAcp.c_str(), badCode.data(), static_cast<uint32_t>(badCode.size()), 0, {} }
     };
-    fk::TUData* synData = pCreateTU(7, mainPathAcp.c_str(), prjPathAcp.c_str());
+    fk::abi::v543::TUData* synData = pCreateTU(7, mainPathAcp.c_str(), prjPathAcp.c_str());
     synData->callback = MockUvCallback;
     synData->defines = defPacked.c_str();
     synData->includePaths = incPacked.c_str();
@@ -313,7 +316,7 @@ int main() {
             "void test_func(GPIO_TypeDef* gpio) {\n"
             "    HAL_G\n"
             "}\n";
-        std::vector<fk::UvUnsavedFile> unsavedPrefix = {
+        std::vector<fk::abi::v543::UvUnsavedFile> unsavedPrefix = {
             { mainPathAcp.c_str(), prefixCode.data(), static_cast<uint32_t>(prefixCode.size()), 0, {} }
         };
         ccData = pCreateTU(1, mainPathAcp.c_str(), prjPathAcp.c_str());
@@ -350,7 +353,7 @@ int main() {
             "void test_func(GPIO_TypeDef* gpio) {\n"
             "\tHAL_G\n"
             "}\n";
-        std::vector<fk::UvUnsavedFile> unsavedTab = {
+        std::vector<fk::abi::v543::UvUnsavedFile> unsavedTab = {
             { mainPathAcp.c_str(), tabCode.data(), static_cast<uint32_t>(tabCode.size()), 0, {} }
         };
         ccData = pCreateTU(1, mainPathAcp.c_str(), prjPathAcp.c_str());
@@ -436,6 +439,296 @@ int main() {
         }
 
         std::printf("[PASS] UTF-8 BOM, UTF-16 fallback, custom snippets.ini, mini_json, and direct filter!\n");
+    }
+
+    // --- TEST 9: Multi-version Keil ABI detection & adapter safety ---
+    {
+        fk::abi::KeilHostInfo uv543;
+        uv543.hostExeNameLower = L"uv4.exe";
+        uv543.isUv4Host = true;
+        uv543.hasFileVersion = true;
+        uv543.major = 5;
+        uv543.minor = 43;
+        uv543.build = 1;
+        uv543.versionString = "5.43.1.0";
+
+        fk::abi::KeilHostInfo uv533 = uv543;
+        uv533.minor = 33;
+        uv533.build = 0;
+        uv533.versionString = "5.33.0.0";
+
+        fk::abi::KeilHostInfo uv520 = uv543;
+        uv520.minor = 20;
+        uv520.build = 0;
+        uv520.versionString = "5.20.0.0";
+
+        fk::abi::KeilHostInfo testHost;
+        testHost.hostExeNameLower = L"bridge_test.exe";
+        testHost.isUv4Host = false;
+
+        if (fk::abi::ResolveAbiProfile(uv543, "auto") != fk::abi::AbiProfileId::V543) {
+            std::printf("FAIL: Expected UV4 5.43.1.0 to resolve to V543\n");
+            return 1;
+        }
+        if (fk::abi::ResolveAbiProfile(uv533, "auto") != fk::abi::AbiProfileId::V533) {
+            std::printf("FAIL: Expected verified UV4 5.33.0.0 to resolve to V533\n");
+            return 1;
+        }
+        if (fk::abi::ResolveAbiProfile(uv520, "auto") != fk::abi::AbiProfileId::Unsupported) {
+            std::printf("FAIL: Expected unverified UV4 5.20.0.0 to fail safely to Unsupported\n");
+            return 1;
+        }
+        if (fk::abi::ResolveAbiProfile(uv520, "v533") != fk::abi::AbiProfileId::V533) {
+            std::printf("FAIL: Expected explicit override 'v533' to force V533\n");
+            return 1;
+        }
+        if (fk::abi::ResolveAbiProfile(testHost, "auto") != fk::abi::AbiProfileId::V543) {
+            std::printf("FAIL: Expected non-UV4 test host to default to V543\n");
+            return 1;
+        }
+
+        auto unsup = fk::abi::CreateAbiAdapter(fk::abi::AbiProfileId::Unsupported, uv520);
+        if (!unsup || unsup->IsSupported() || unsup->CreateTuHandle() != nullptr) {
+            std::printf("FAIL: UnsupportedAbiAdapter must be a safe no-op\n");
+            return 1;
+        }
+
+        auto v533Adapter = fk::abi::CreateAbiAdapter(fk::abi::AbiProfileId::V533, uv533);
+        if (!v533Adapter || !v533Adapter->IsSupported() || std::strcmp(v533Adapter->ProfileName(), "v533") != 0) {
+            std::printf("FAIL: V533 adapter creation/name mismatch\n");
+            return 1;
+        }
+
+        auto v543Adapter = fk::abi::CreateAbiAdapter(fk::abi::AbiProfileId::V543, uv543);
+        auto handle = v543Adapter->CreateTuHandle();
+        if (!v543Adapter->IsSupported() || !handle || !handle->RawAbiPtr()) {
+            std::printf("FAIL: V543AbiAdapter failed to allocate TU handle\n");
+            return 1;
+        }
+        handle->ResetForAction(7, "C:\\test\\a.c", "C:\\test\\p.uvprojx");
+        fk::SyntaxOutcome synOut;
+        synOut.ok = true;
+        fk::InternalDiag diag;
+        diag.severity = 2;
+        diag.line = 12;
+        diag.column = 4;
+        diag.messageAcp = "test error";
+        diag.filePathAcp = "C:\\test\\a.c";
+        synOut.diagnostics.push_back(diag);
+        handle->PublishDiagnostics(synOut);
+        auto* rawTu = static_cast<fk::abi::v543::TUData*>(handle->RawAbiPtr());
+        if (rawTu->diagMap.size() != 1 || rawTu->diagMap["C:\\test\\a.c"].size() != 1 ||
+            rawTu->diagMap["C:\\test\\a.c"][0].line != 12 || rawTu->diagMap["C:\\test\\a.c"][0].message != "test error") {
+            std::printf("FAIL: V543TuHandle PublishDiagnostics mapping mismatch\n");
+            return 1;
+        }
+        std::printf("[PASS] Multi-version ABI profile resolution & adapter layer!\n");
+    }
+
+    // --- TEST 10: Callable completion detection & auto function "()" insertion guards ---
+    {
+        fk::JsonValue lspResp;
+        const char* sampleJson =
+            "{\"items\":["
+            "{\"label\":\" HAL_GPIO_WritePin(GPIO_TypeDef *GPIOx, unsigned short Pin, int PinState)\","
+            " \"filterText\":\"HAL_GPIO_WritePin\",\"insertText\":\"HAL_GPIO_WritePin\",\"kind\":3},"
+            "{\"label\":\" push_back(int x)\",\"filterText\":\"push_back\",\"kind\":2},"
+            "{\"label\":\" MyClass(int v)\",\"filterText\":\"MyClass\",\"kind\":4},"
+            "{\"label\":\" SET_BIT(REG, BIT)\",\"filterText\":\"SET_BIT\",\"kind\":1},"
+            "{\"label\":\" GPIO_PIN_0\",\"filterText\":\"GPIO_PIN_0\",\"kind\":1},"
+            "{\"label\":\" MODER\",\"filterText\":\"MODER\",\"kind\":5},"
+            "{\"label\":\" GPIO_TypeDef\",\"filterText\":\"GPIO_TypeDef\",\"kind\":22},"
+            "{\"label\":\" return\",\"filterText\":\"return\",\"kind\":14}"
+            "]}";
+        if (!fk::JsonValue::Parse(sampleJson, lspResp)) {
+            std::printf("FAIL: Failed to parse sample completion JSON\n");
+            return 1;
+        }
+        auto callables = fk::ExtractCallableCompletionSymbols(lspResp);
+        if (callables.count("HAL_GPIO_WritePin") != 1 ||
+            callables.count("push_back") != 1 ||
+            callables.count("MyClass") != 1 ||
+            callables.count("SET_BIT") != 1) {
+            std::printf("FAIL: Missing expected callable symbols\n");
+            return 1;
+        }
+        if (callables.count("GPIO_PIN_0") != 0 ||
+            callables.count("MODER") != 0 ||
+            callables.count("GPIO_TypeDef") != 0 ||
+            callables.count("return") != 0) {
+            std::printf("FAIL: Non-callable symbol falsely marked callable\n");
+            return 1;
+        }
+
+        // Positive cases: insert () and put caret inside
+        if (!fk::ShouldInsertFunctionParens("    HAL_GPIO_WritePin", 21, "HAL_GPIO_WritePin") ||
+            !fk::ShouldInsertFunctionParens("    HAL_GPIO_WritePin\r\n", 21, "HAL_GPIO_WritePin") ||
+            !fk::ShouldInsertFunctionParens("    HAL_GPIO_WritePin;", 21, "HAL_GPIO_WritePin") ||
+            !fk::ShouldInsertFunctionParens("    foo(HAL_GPIO_WritePin)", 25, "HAL_GPIO_WritePin") ||
+            !fk::ShouldInsertFunctionParens("    obj.push_back", 17, "push_back") ||
+            !fk::ShouldInsertFunctionParens("    ptr->push_back", 18, "push_back") ||
+            !fk::ShouldInsertFunctionParens("    ns::func", 12, "func") ||
+            !fk::ShouldInsertFunctionParens("    func + (a + b)", 8, "func")) {
+            std::printf("FAIL: ShouldInsertFunctionParens rejected a valid function call site\n");
+            return 1;
+        }
+
+        // Negative cases: avoid duplicate '(', fill-up chars, mid-identifier, preprocessor
+        if (fk::ShouldInsertFunctionParens("    HAL_GPIO_WritePin(gpio, pin)", 21, "HAL_GPIO_WritePin") ||
+            fk::ShouldInsertFunctionParens("    HAL_GPIO_WritePin  (gpio, pin)", 21, "HAL_GPIO_WritePin") ||
+            fk::ShouldInsertFunctionParens("    HAL_GPIO_WritePin(", 22, "HAL_GPIO_WritePin") ||
+            fk::ShouldInsertFunctionParens("    HAL_GPIO_WritePin;", 22, "HAL_GPIO_WritePin") ||
+            fk::ShouldInsertFunctionParens("    HAL_GPIO_WritePinEx", 21, "HAL_GPIO_WritePin") ||
+            fk::ShouldInsertFunctionParens("    my_HAL_GPIO_WritePin", 24, "HAL_GPIO_WritePin") ||
+            fk::ShouldInsertFunctionParens("  #ifdef SET_BIT", 16, "SET_BIT")) {
+            std::printf("FAIL: ShouldInsertFunctionParens allowed an invalid insertion site\n");
+            return 1;
+        }
+
+        std::printf("[PASS] Callable completion detection & auto function '()' guards!\n");
+    }
+
+    // --- TEST 11: End-to-end Win32 WH_CALLWNDPROCRET + WH_GETMESSAGE Scintilla AutoC hook ---
+    {
+        struct MockSciState {
+            std::string buf;
+            LRESULT caretPos = 0;
+            LRESULT targetStart = 0;
+            LRESULT targetEnd = 0;
+            int beginUndoCount = 0;
+            int endUndoCount = 0;
+        };
+        static MockSciState* g_mockSci = nullptr;
+
+        auto mockSciProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+            MockSciState* st = g_mockSci;
+            if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+            switch (msg) {
+                case 2008: return st->caretPos; // SCI_GETCURRENTPOS
+                case 2010: return 11;           // SCI_GETSTYLEAT -> SCE_C_IDENTIFIER
+                case 2078: ++st->beginUndoCount; return 0; // SCI_BEGINUNDOACTION
+                case 2079: ++st->endUndoCount; return 0;   // SCI_ENDUNDOACTION
+                case 2102: return 0;            // SCI_AUTOCACTIVE
+                case 2140: return 0;            // SCI_GETREADONLY
+                case 2143: return st->caretPos; // SCI_GETSELECTIONSTART
+                case 2145: return st->caretPos; // SCI_GETSELECTIONEND
+                case 2153: {                    // SCI_GETLINE
+                    if (lParam == 0) return static_cast<LRESULT>(st->buf.size());
+                    std::memcpy(reinterpret_cast<char*>(lParam), st->buf.data(), st->buf.size());
+                    return static_cast<LRESULT>(st->buf.size());
+                }
+                case 2160: st->caretPos = static_cast<LRESULT>(wParam); return 0; // SCI_SETSEL
+                case 2166: return 0;            // SCI_LINEFROMPOSITION
+                case 2167: return 0;            // SCI_POSITIONFROMLINE
+                case 2190: st->targetStart = static_cast<LRESULT>(wParam); return 0; // SCI_SETTARGETSTART
+                case 2192: st->targetEnd = static_cast<LRESULT>(wParam); return 0;   // SCI_SETTARGETEND
+                case 2194: {                    // SCI_REPLACETARGET
+                    const char* rep = reinterpret_cast<const char*>(lParam);
+                    size_t len = static_cast<size_t>(wParam);
+                    size_t s = static_cast<size_t>(st->targetStart);
+                    size_t e = static_cast<size_t>(st->targetEnd);
+                    st->buf.replace(s, e - s, rep, len);
+                    return static_cast<LRESULT>(len);
+                }
+                case 4002: return 3;            // SCI_GETLEXER -> SCLEX_CPP
+                default: return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
+        };
+
+        HINSTANCE hInst = GetModuleHandleW(nullptr);
+        WNDCLASSW parentCls{};
+        parentCls.lpfnWndProc = DefWindowProcW;
+        parentCls.hInstance = hInst;
+        parentCls.lpszClassName = L"FastKeil_MockParent_Test";
+        RegisterClassW(&parentCls);
+
+        WNDCLASSW sciCls{};
+        sciCls.lpfnWndProc = mockSciProc;
+        sciCls.hInstance = hInst;
+        sciCls.lpszClassName = L"Scintilla";
+        RegisterClassW(&sciCls);
+
+        HWND parentHwnd = CreateWindowExW(0, parentCls.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
+                                          0, 0, 100, 100, nullptr, nullptr, hInst, nullptr);
+        HWND sciHwnd = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD,
+                                       0, 0, 100, 100, parentHwnd, nullptr, hInst, nullptr);
+        if (!parentHwnd || !sciHwnd) {
+            std::printf("FAIL: Could not create mock Scintilla windows\n");
+            return 1;
+        }
+
+        MockSciState st;
+        g_mockSci = &st;
+
+        fk::EditorAssist::Instance().InstallOnCurrentThread();
+        fk::EditorAssist::Instance().UpdateCallableCompletions(sciHwnd, { "HAL_GPIO_WritePin" });
+
+        auto pumpMessages = []() {
+            MSG msg{};
+            while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+        };
+
+        auto fireAutoC = [&](const char* sym, int ch) {
+            fk::sci::ScNotificationHeader scn{};
+            scn.nmhdr.hwndFrom = sciHwnd;
+            scn.nmhdr.idFrom = 1;
+            scn.nmhdr.code = fk::sci::kScnAutoCSelection;
+            scn.position = 4;
+            scn.ch = ch;
+            scn.text = sym;
+            SendMessageA(parentHwnd, WM_NOTIFY, 1, reinterpret_cast<LPARAM>(&scn));
+            pumpMessages();
+        };
+
+        // 1. Callable completion via Enter/Tab -> inserts "()" and places caret between '(' and ')'
+        st.buf = "    HAL_GPIO_WritePin";
+        st.caretPos = 21;
+        fireAutoC("HAL_GPIO_WritePin", 0);
+        if (st.buf != "    HAL_GPIO_WritePin()" || st.caretPos != 22 ||
+            st.beginUndoCount != 1 || st.endUndoCount != 1) {
+            std::printf("FAIL: Mock Scintilla function completion got buf='%s' caret=%ld undo=(%d,%d)\n",
+                        st.buf.c_str(), static_cast<long>(st.caretPos), st.beginUndoCount, st.endUndoCount);
+            return 1;
+        }
+
+        // 2. Non-callable completion -> no "()"
+        st.buf = "    gpio->MODER";
+        st.caretPos = 15;
+        fireAutoC("MODER", 0);
+        if (st.buf != "    gpio->MODER" || st.caretPos != 15) {
+            std::printf("FAIL: Non-callable completion modified buffer: '%s'\n", st.buf.c_str());
+            return 1;
+        }
+
+        // 3. Fill-up '(' completion -> no duplicate "()"
+        st.buf = "    HAL_GPIO_WritePin(";
+        st.caretPos = 22;
+        fireAutoC("HAL_GPIO_WritePin", '(');
+        if (st.buf != "    HAL_GPIO_WritePin(" || st.caretPos != 22) {
+            std::printf("FAIL: Fill-up '(' completion modified buffer: '%s'\n", st.buf.c_str());
+            return 1;
+        }
+
+        // 4. Existing '(' after caret -> no duplicate "()"
+        st.buf = "    HAL_GPIO_WritePin(gpio, pin)";
+        st.caretPos = 21;
+        fireAutoC("HAL_GPIO_WritePin", 0);
+        if (st.buf != "    HAL_GPIO_WritePin(gpio, pin)" || st.caretPos != 21) {
+            std::printf("FAIL: Existing '(' completion modified buffer: '%s'\n", st.buf.c_str());
+            return 1;
+        }
+
+        fk::EditorAssist::Instance().Uninstall();
+        g_mockSci = nullptr;
+        DestroyWindow(sciHwnd);
+        DestroyWindow(parentHwnd);
+        UnregisterClassW(L"Scintilla", hInst);
+        UnregisterClassW(parentCls.lpszClassName, hInst);
+
+        std::printf("[PASS] End-to-end Win32 Scintilla AutoC hook inserts '()' and centers caret!\n");
     }
 
     // --- Clean teardown ---

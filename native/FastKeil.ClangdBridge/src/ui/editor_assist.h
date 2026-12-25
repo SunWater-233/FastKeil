@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 
 namespace fk {
 
@@ -40,6 +41,12 @@ bool ExpandCppSnippet(std::string_view keyword,
 // Parse a snippets.ini file (lines of "trigger=template" with \n, \t, \\ escapes and '|' caret).
 std::map<std::string, std::string> ParseCustomSnippetsIni(std::string_view iniContent);
 
+// Pure helper: determine whether "()" should be appended immediately after `completedSymbol`
+// ending at byte offset `caretCol` within `lineText`.
+bool ShouldInsertFunctionParens(std::string_view lineText,
+                                size_t caretCol,
+                                std::string_view completedSymbol);
+
 class EditorAssist {
 public:
     static EditorAssist& Instance();
@@ -54,9 +61,13 @@ public:
     // Thread-safe: called from completion worker to open Scintilla AutoC popup on the UI thread.
     void PostDirectPopup(HWND hwnd, LRESULT expectedPos, size_t wordLen, std::string list);
 
+    // Thread-safe: record callable symbol names from the latest clangd completion response.
+    void UpdateCallableCompletions(HWND hwnd, std::unordered_set<std::string> symbols);
+
 private:
     EditorAssist() = default;
     static LRESULT CALLBACK GetMsgProc(int code, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK CallWndRetProc(int code, WPARAM wParam, LPARAM lParam);
     static VOID CALLBACK RetriggerTimerProc(HWND hwnd, UINT msg, UINT_PTR idEvent, DWORD dwTime);
 
     void LoadCustomSnippets();
@@ -65,11 +76,16 @@ private:
     void CancelRetriggerTimer();
     void OnRetriggerTimer(HWND hwnd);
     void HandleShowDirectPopup(HWND hwnd);
+    void OnScnAutoCSelection(const NMHDR* nm);
+    void HandlePostAutoC(HWND hwnd);
+    bool IsCallableCompletion(HWND hwnd, std::string_view symbol);
 
     HHOOK hook_ = nullptr;
+    HHOOK callWndRetHook_ = nullptr;
     HANDLE ownedSnippetGuard_ = nullptr;
     DWORD hookThreadId_ = 0;
     UINT showPopupMsg_ = 0;
+    UINT postAutoCMsg_ = 0;
     UINT_PTR retriggerTimerId_ = 0;
 
     HWND pendingTimerHwnd_ = nullptr;
@@ -87,6 +103,18 @@ private:
     };
     std::mutex popupMu_;
     PendingPopup pendingPopup_;
+
+    std::mutex callableMu_;
+    std::map<HWND, std::unordered_set<std::string>> callableByHwnd_;
+    std::unordered_set<std::string> fallbackCallables_;
+    HWND lastCallableHwnd_ = nullptr;
+
+    struct PendingPostAutoC {
+        HWND hwnd = nullptr;
+        std::string symbol;
+    };
+    std::mutex postAutoCMu_;
+    PendingPostAutoC pendingPostAutoC_;
 };
 
 } // namespace fk

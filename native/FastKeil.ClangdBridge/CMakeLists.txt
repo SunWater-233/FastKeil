@@ -16,56 +16,74 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Force static CRT (/MT) matching UV4.exe (MSVC 14.29 /MT, _ITERATOR_DEBUG_LEVEL=0)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
-add_library(FastKeil.ClangdBridge SHARED
-    src/encoding.cpp
-    src/mini_json.cpp
-    src/config.cpp
-    src/clangd_client.cpp
-    src/scintilla_bridge.cpp
-    src/editor_assist.cpp
-    src/completion_service.cpp
-    src/syntax_service.cpp
-    src/bridge.cpp
-    src/version.rc
-    FastKeil.ClangdBridge.def
+# ---------------------------------------------------------------------------
+# Layer 1: Keil-version-agnostic Core Engine + UI Assist (static library)
+# Intentionally does NOT include src/abi so core code cannot couple to any
+# Keil binary struct layout.
+# ---------------------------------------------------------------------------
+add_library(FastKeil.ClangdBridge.Core STATIC
+    src/core/encoding.cpp
+    src/core/mini_json.cpp
+    src/core/config.cpp
+    src/core/clangd_client.cpp
+    src/core/completion_service.cpp
+    src/core/syntax_service.cpp
+    src/core/bridge_engine.cpp
+    src/ui/scintilla_bridge.cpp
+    src/ui/editor_assist.cpp
 )
 
-target_include_directories(FastKeil.ClangdBridge PRIVATE src)
-target_compile_definitions(FastKeil.ClangdBridge PRIVATE
+target_include_directories(FastKeil.ClangdBridge.Core PUBLIC
+    src/core
+    src/ui
+)
+target_compile_definitions(FastKeil.ClangdBridge.Core PUBLIC
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS
     _ITERATOR_DEBUG_LEVEL=0
 )
-target_compile_options(FastKeil.ClangdBridge PRIVATE
+target_compile_options(FastKeil.ClangdBridge.Core PUBLIC
     /W4
     /utf-8
     /EHsc
     /Zc:__cplusplus
 )
-target_link_libraries(FastKeil.ClangdBridge PRIVATE
+target_link_libraries(FastKeil.ClangdBridge.Core PUBLIC
     kernel32
     user32
     advapi32
     shlwapi
 )
 
+# ---------------------------------------------------------------------------
+# Layer 2: Keil ABI Adapter & DLL Exports (shared library)
+# ---------------------------------------------------------------------------
+add_library(FastKeil.ClangdBridge SHARED
+    src/abi/keil_version.cpp
+    src/abi/abi_v543.cpp
+    src/abi/exports.cpp
+    src/version.rc
+    FastKeil.ClangdBridge.def
+)
+
+target_include_directories(FastKeil.ClangdBridge PRIVATE src/abi)
+target_link_libraries(FastKeil.ClangdBridge PRIVATE
+    FastKeil.ClangdBridge.Core
+    version
+)
+
+# ---------------------------------------------------------------------------
+# Unit & End-to-End Integration Tests
+# ---------------------------------------------------------------------------
 add_executable(bridge_test
     tests/bridge_test.cpp
-    src/encoding.cpp
-    src/mini_json.cpp
-    src/config.cpp
-    src/scintilla_bridge.cpp
-    src/editor_assist.cpp
-    src/completion_service.cpp
+    src/abi/keil_version.cpp
+    src/abi/abi_v543.cpp
 )
-target_include_directories(bridge_test PRIVATE src)
-target_compile_definitions(bridge_test PRIVATE
-    WIN32_LEAN_AND_MEAN
-    NOMINMAX
-    _CRT_SECURE_NO_WARNINGS
-    _ITERATOR_DEBUG_LEVEL=0
+target_include_directories(bridge_test PRIVATE src/abi)
+target_link_libraries(bridge_test PRIVATE
+    FastKeil.ClangdBridge.Core
+    version
 )
-target_compile_options(bridge_test PRIVATE /W4 /utf-8 /EHsc /Zc:__cplusplus)
-target_link_libraries(bridge_test PRIVATE kernel32 user32 advapi32 shlwapi)
 add_dependencies(bridge_test FastKeil.ClangdBridge)

@@ -114,6 +114,42 @@ bool ExpandCppSnippet(std::string_view keyword,
     return false;
 }
 
+bool ShouldInsertFunctionParens(std::string_view lineText,
+                                size_t caretCol,
+                                std::string_view completedSymbol) {
+    if (completedSymbol.empty() || caretCol < completedSymbol.size() || caretCol > lineText.size()) {
+        return false;
+    }
+
+    size_t indentEnd = 0;
+    while (indentEnd < lineText.size() && (lineText[indentEnd] == ' ' || lineText[indentEnd] == '\t')) {
+        ++indentEnd;
+    }
+    if (indentEnd < lineText.size() && lineText[indentEnd] == '#') {
+        return false;
+    }
+
+    size_t wordStart = caretCol - completedSymbol.size();
+    if (lineText.compare(wordStart, completedSymbol.size(), completedSymbol) != 0) {
+        return false;
+    }
+    if (wordStart > 0 && sci::IsIdentChar(lineText[wordStart - 1])) {
+        return false;
+    }
+    if (caretCol < lineText.size() && sci::IsIdentChar(lineText[caretCol])) {
+        return false;
+    }
+
+    size_t next = caretCol;
+    while (next < lineText.size() && (lineText[next] == ' ' || lineText[next] == '\t')) {
+        ++next;
+    }
+    if (next < lineText.size() && lineText[next] == '(') {
+        return false;
+    }
+    return true;
+}
+
 EditorAssist& EditorAssist::Instance() {
     static EditorAssist inst;
     return inst;
@@ -148,7 +184,7 @@ void EditorAssist::LoadCustomSnippets() {
 void EditorAssist::InstallOnCurrentThread() {
     if (hook_ != nullptr) return;
     const auto& cfg = ConfigManager::Instance().Config();
-    if (!cfg.snippetsEnabled && !cfg.autoRetriggerCompletion) return;
+    if (!cfg.snippetsEnabled && !cfg.autoRetriggerCompletion && !cfg.autoFunctionParens) return;
 
     if (cfg.snippetsEnabled) {
         std::wstring guardName = L"Local\\FastKeil_SnippetHook_" + std::to_wstring(GetCurrentProcessId());
@@ -164,6 +200,8 @@ void EditorAssist::InstallOnCurrentThread() {
     }
 
     showPopupMsg_ = RegisterWindowMessageW(L"FastKeil_ShowAutoC_v1");
+    postAutoCMsg_ = RegisterWindowMessageW(cfg.isUvClang ? L"FastKeil_PostAutoC_AC6_v1"
+                                                         : L"FastKeil_PostAutoC_AC5_v1");
     retriggerTimerId_ = cfg.isUvClang ? 0x464B0001u : 0x464B0002u;
 
     DWORD tid = GetCurrentThreadId();
@@ -179,14 +217,28 @@ void EditorAssist::InstallOnCurrentThread() {
 
     hook_ = hk;
     hookThreadId_ = tid;
-    LogMsg(1, "UI hook installed on thread %lu (snippets=%d retrigger=%d)",
+
+    if (cfg.autoFunctionParens) {
+        callWndRetHook_ = SetWindowsHookExW(WH_CALLWNDPROCRET, &EditorAssist::CallWndRetProc, nullptr, tid);
+        if (!callWndRetHook_) {
+            LogMsg(1, "EditorAssist: SetWindowsHookExW(WH_CALLWNDPROCRET) failed (%lu)",
+                   static_cast<unsigned long>(GetLastError()));
+        }
+    }
+
+    LogMsg(1, "UI hook installed on thread %lu (snippets=%d retrigger=%d funcParens=%d)",
            static_cast<unsigned long>(tid),
            ownedSnippetGuard_ != nullptr ? 1 : 0,
-           cfg.autoRetriggerCompletion ? 1 : 0);
+           cfg.autoRetriggerCompletion ? 1 : 0,
+           callWndRetHook_ != nullptr ? 1 : 0);
 }
 
 void EditorAssist::Uninstall() {
     CancelRetriggerTimer();
+    if (callWndRetHook_) {
+        UnhookWindowsHookEx(callWndRetHook_);
+        callWndRetHook_ = nullptr;
+    }
     if (hook_) {
         UnhookWindowsHookEx(hook_);
         hook_ = nullptr;
@@ -199,6 +251,10 @@ void EditorAssist::Uninstall() {
 }
 
 void EditorAssist::DetachOnExit() {
+    if (callWndRetHook_) {
+        UnhookWindowsHookEx(callWndRetHook_);
+        callWndRetHook_ = nullptr;
+    }
     if (hook_) {
         UnhookWindowsHookEx(hook_);
         hook_ = nullptr;
@@ -220,6 +276,37 @@ void EditorAssist::PostDirectPopup(HWND hwnd, LRESULT expectedPos, size_t wordLe
         pendingPopup_.list = std::move(list);
     }
     PostMessageA(hwnd, showPopupMsg_, 0, 0);
+}
+
+void EditorAssist::UpdateCallableCompletions(HWND hwnd, std::unordered_set<std::string> symbols) {
+    std::lock_guard<std::mutex> lk(callableMu_);
+    if (hwnd) {
+        callableByHwnd_[hwnd] = std::move(symbols);
+        lastCallableHwnd_ = hwnd;
+        if (callableByHwnd_.size() > 32) {
+            for (auto it = callableByHwnd_.begin(); it != callableByHwnd_.end(); ) {
+                if (!IsWindow(it->first)) it = callableByHwnd_.erase(it);
+                else ++it;
+            }
+        }
+    } else {
+        fallbackCallables_ = std::move(symbols);
+        lastCallableHwnd_ = nullptr;
+    }
+}
+
+bool EditorAssist::IsCallableCompletion(HWND hwnd, std::string_view symbol) {
+    std::lock_guard<std::mutex> lk(callableMu_);
+    std::string key(symbol);
+    if (hwnd) {
+        if (auto it = callableByHwnd_.find(hwnd); it != callableByHwnd_.end()) {
+            if (it->second.find(key) != it->second.end()) return true;
+        }
+    }
+    if (lastCallableHwnd_ == nullptr) {
+        return fallbackCallables_.find(key) != fallbackCallables_.end();
+    }
+    return false;
 }
 
 void EditorAssist::ArmRetriggerTimer(HWND hwnd, bool fromDelete) {
@@ -321,6 +408,84 @@ void EditorAssist::HandleShowDirectPopup(HWND hwnd) {
     sci::ShowAutoC(popup.hwnd, popup.wordLen, popup.list);
 }
 
+LRESULT CALLBACK EditorAssist::CallWndRetProc(int code, WPARAM wParam, LPARAM lParam) {
+    auto& self = Instance();
+    if (code == HC_ACTION && lParam != 0) {
+        const auto* ret = reinterpret_cast<const CWPRETSTRUCT*>(lParam);
+        if (ret->message == WM_NOTIFY && ret->lParam != 0) {
+            const auto* nm = reinterpret_cast<const NMHDR*>(ret->lParam);
+            if (nm->code == sci::kScnAutoCSelection) {
+                self.OnScnAutoCSelection(nm);
+            }
+        }
+    }
+    return CallNextHookEx(self.callWndRetHook_, code, wParam, lParam);
+}
+
+void EditorAssist::OnScnAutoCSelection(const NMHDR* nm) {
+    if (!nm || postAutoCMsg_ == 0) return;
+    if (!ConfigManager::Instance().Config().autoFunctionParens) return;
+
+    const auto* scn = reinterpret_cast<const sci::ScNotificationHeader*>(nm);
+    // Skip printable fill-up characters (e.g. '(', ';', ',', '.') so we never double-insert parens
+    // or append () when taking a function pointer followed by ',' / ';'.
+    if (scn->ch != 0 && scn->ch != '\r' && scn->ch != '\n' && scn->ch != '\t') return;
+    if (!scn->text || !*scn->text) return;
+
+    HWND hwnd = nm->hwndFrom;
+    if (!sci::IsScintillaHwnd(hwnd)) return;
+
+    std::string_view raw(scn->text);
+    size_t cut = raw.find_first_of("? \t\r\n(");
+    if (cut != std::string_view::npos) raw = raw.substr(0, cut);
+    if (raw.empty()) return;
+
+    bool callable = IsCallableCompletion(hwnd, raw);
+    LogMsg(2, "SCN_AUTOCSELECTION symbol='%.*s' ch=%d callable=%d",
+           static_cast<int>(raw.size()), raw.data(), scn->ch, callable ? 1 : 0);
+    if (!callable) return;
+
+    {
+        std::lock_guard<std::mutex> lk(postAutoCMu_);
+        pendingPostAutoC_.hwnd = hwnd;
+        pendingPostAutoC_.symbol.assign(raw);
+    }
+    PostMessageA(hwnd, postAutoCMsg_, 0, 0);
+}
+
+void EditorAssist::HandlePostAutoC(HWND hwnd) {
+    PendingPostAutoC pending;
+    {
+        std::lock_guard<std::mutex> lk(postAutoCMu_);
+        if (pendingPostAutoC_.hwnd != hwnd || pendingPostAutoC_.symbol.empty()) return;
+        pending = std::move(pendingPostAutoC_);
+        pendingPostAutoC_ = {};
+    }
+
+    CancelRetriggerTimer();
+
+    if (!sci::IsScintillaHwnd(pending.hwnd) || sci::IsReadOnly(pending.hwnd) || !sci::IsCppEditor(pending.hwnd)) return;
+    if (sci::HasSelection(pending.hwnd) || sci::IsAutoCActive(pending.hwnd)) return;
+
+    LRESULT pos = sci::GetCurrentPos(pending.hwnd);
+    if (pos <= 0) return;
+    LRESULT line0 = sci::GetLineFromPos(pending.hwnd, pos);
+    LRESULT lineStart = sci::GetPosFromLine(pending.hwnd, line0);
+    if (lineStart < 0 || pos < lineStart) return;
+
+    std::string lineText;
+    if (!sci::ReadLine(pending.hwnd, line0, lineText)) return;
+
+    size_t col = static_cast<size_t>(pos - lineStart);
+    if (!ShouldInsertFunctionParens(lineText, col, pending.symbol)) return;
+
+    LRESULT wordStartPos = pos - static_cast<LRESULT>(pending.symbol.size());
+    if (sci::IsForbiddenCppStyle(sci::GetStyleAt(pending.hwnd, wordStartPos))) return;
+
+    sci::ReplaceRangeAndSetCaret(pending.hwnd, pos, pos, "()", 1);
+    LogMsg(2, "Inserted '()' for function completion '%s'", pending.symbol.c_str());
+}
+
 LRESULT CALLBACK EditorAssist::GetMsgProc(int code, WPARAM wParam, LPARAM lParam) {
     auto& self = Instance();
     if (code == HC_ACTION && wParam == PM_REMOVE && lParam != 0) {
@@ -334,6 +499,18 @@ LRESULT CALLBACK EditorAssist::GetMsgProc(int code, WPARAM wParam, LPARAM lParam
             }
             if (mine) {
                 self.HandleShowDirectPopup(msg->hwnd);
+                msg->message = WM_NULL;
+                msg->wParam = 0;
+                msg->lParam = 0;
+            }
+        } else if (self.postAutoCMsg_ != 0 && msg->message == self.postAutoCMsg_) {
+            bool mine = false;
+            {
+                std::lock_guard<std::mutex> lk(self.postAutoCMu_);
+                mine = (self.pendingPostAutoC_.hwnd == msg->hwnd && !self.pendingPostAutoC_.symbol.empty());
+            }
+            if (mine) {
+                self.HandlePostAutoC(msg->hwnd);
                 msg->message = WM_NULL;
                 msg->wParam = 0;
                 msg->lParam = 0;

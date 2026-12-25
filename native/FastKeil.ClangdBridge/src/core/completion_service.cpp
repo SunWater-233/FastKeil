@@ -6,7 +6,9 @@
 
 namespace fk {
 
-std::string FormatCompletionItem(const JsonValue& item) {
+namespace {
+
+std::string ExtractCompletionBareName(const JsonValue& item) {
     std::string text;
     if (const JsonValue* ft = item.Get("filterText"); ft && ft->IsString() && !ft->AsString().empty()) {
         text = ft->AsString();
@@ -22,6 +24,35 @@ std::string FormatCompletionItem(const JsonValue& item) {
     }
     size_t cut = text.find_first_of("(< \t\r\n");
     if (cut != std::string::npos) text.resize(cut);
+    return text;
+}
+
+bool IsCallableCompletionItem(const JsonValue& item, std::string_view bareName) {
+    if (bareName.empty()) return false;
+    int kind = static_cast<int>(item.Get("kind") ? item.Get("kind")->AsInt(0) : 0);
+    if (kind == 2 || kind == 3 || kind == 4) { // Method, Function, Constructor
+        return true;
+    }
+    if (kind == 1) { // Text (clangd uses Text for preprocessor macros)
+        if (const JsonValue* lb = item.Get("label"); lb && lb->IsString()) {
+            std::string_view label = lb->AsString();
+            while (!label.empty() && (label.front() == ' ' || static_cast<unsigned char>(label.front()) > 0x7F)) {
+                label.remove_prefix(1);
+            }
+            if (label.size() > bareName.size() &&
+                label.compare(0, bareName.size(), bareName) == 0 &&
+                label[bareName.size()] == '(') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+std::string FormatCompletionItem(const JsonValue& item) {
+    std::string text = ExtractCompletionBareName(item);
     if (text.empty()) return {};
 
     int kind = static_cast<int>(item.Get("kind") ? item.Get("kind")->AsInt(0) : 0);
@@ -87,6 +118,23 @@ std::vector<std::string> BuildSortedCompletionItems(const JsonValue& lspResult,
     std::sort(sortedItems.begin(), sortedItems.end());
     sortedItems.erase(std::unique(sortedItems.begin(), sortedItems.end()), sortedItems.end());
     return sortedItems;
+}
+
+std::unordered_set<std::string> ExtractCallableCompletionSymbols(const JsonValue& lspResult) {
+    const JsonValue* itemsArr = nullptr;
+    if (lspResult.IsArray()) itemsArr = &lspResult;
+    else if (lspResult.IsObject()) itemsArr = lspResult.Get("items");
+
+    std::unordered_set<std::string> callables;
+    if (!itemsArr || !itemsArr->IsArray()) return callables;
+
+    for (const auto& it : itemsArr->arrVal) {
+        std::string bare = ExtractCompletionBareName(it);
+        if (IsCallableCompletionItem(it, bare)) {
+            callables.insert(std::move(bare));
+        }
+    }
+    return callables;
 }
 
 std::string JoinCompletionItems(const std::vector<std::string>& items, char separator) {

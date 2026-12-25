@@ -22,7 +22,9 @@ struct BridgeConfig {
     bool isUvClang = false;           // true if loaded as UvClang.dll (AC6)
     bool snippetsEnabled = true;      // C/C++ Tab snippet expansion (if/for/while/switch/...)
     bool autoRetriggerCompletion = true; // Auto-retrigger completion after Backspace / >3-char edits
+    bool autoFunctionParens = true;   // Auto-append () and place caret inside after function completion
     int logLevel = 1;                 // 0=off, 1=info, 2=debug
+    std::string abiProfile = "auto";  // "auto", "v543", or "unsupported" (overridden by FASTKEIL_KEIL_ABI)
     std::vector<std::string> extraUserFlags;
 };
 
@@ -72,6 +74,7 @@ private:
     std::wstring DiscoverClangd();
 
     BridgeConfig cfg_;
+    bool initialized_ = false;
     // lowercased basename -> set of ignored lines (0 means '*' = ignore all lines)
     std::map<std::string, std::set<uint32_t>> uvccIgnore_;
 

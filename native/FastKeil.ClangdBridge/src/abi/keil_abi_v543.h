@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace fk {
+namespace fk::abi::v543 {
 
 // Callback invoked on UV4.exe (0x0071d840)
 // msgId:
@@ -139,4 +139,4 @@ static_assert(offsetof(TUData, skippedRanges)         == 0x2c0, "offset mismatch
 static_assert(offsetof(TUData, sleepBeforeParse)      == 0x2c8, "offset mismatch: sleepBeforeParse");
 static_assert(sizeof(TUData)                          == 0x2cc, "TUData total size must be 0x2cc");
 
-} // namespace fk
+} // namespace fk::abi::v543

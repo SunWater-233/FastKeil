@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace fk {
@@ -18,6 +19,10 @@ bool DetectPointerArrowFixit(const JsonValue& itemsArr);
 // Extract, format, sort, and deduplicate all completion labels from an LSP completion result.
 std::vector<std::string> BuildSortedCompletionItems(const JsonValue& lspResult,
                                                     const JsonValue** outItemsArr = nullptr);
+
+// Extract bare identifier names of callable completion items (functions, methods, constructors,
+// and function-like macros) from an LSP completion result.
+std::unordered_set<std::string> ExtractCallableCompletionSymbols(const JsonValue& lspResult);
 
 // Join completion items with Scintilla's listSeparator.
 std::string JoinCompletionItems(const std::vector<std::string>& items, char separator);

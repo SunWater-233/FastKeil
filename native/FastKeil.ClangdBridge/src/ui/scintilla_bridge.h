@@ -1,10 +1,27 @@
 #pragma once
 
 #include <windows.h>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
 namespace fk::sci {
+
+// Standard Scintilla notification code (consistent across Scintilla 1.x - 5.x)
+constexpr UINT kScnAutoCSelection = 2022;
+
+// ABI-stable prefix of Scintilla's SCNotification struct (consistent across Scintilla 1.x - 5.x)
+struct ScNotificationHeader {
+    NMHDR       nmhdr;
+    intptr_t    position;
+    int         ch;
+    int         modifiers;
+    int         modificationType;
+    const char* text;
+};
+static_assert(offsetof(ScNotificationHeader, position) == sizeof(NMHDR), "SCNotification::position offset mismatch");
+static_assert(offsetof(ScNotificationHeader, ch) == sizeof(NMHDR) + sizeof(intptr_t), "SCNotification::ch offset mismatch");
+static_assert(offsetof(ScNotificationHeader, text) == sizeof(NMHDR) + sizeof(intptr_t) + 3 * sizeof(int), "SCNotification::text offset mismatch");
 
 bool IsIdentChar(char c);
 bool IsScintillaHwnd(HWND hwnd);

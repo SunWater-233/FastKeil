@@ -1,6 +1,6 @@
 param(
     [ValidateSet('Enable', 'Restore')][string]$Mode = 'Enable',
-    [string]$KeilRoot = "$env:LOCALAPPDATA\Keil_v5",
+    [string]$KeilRoot = '',
     [switch]$SkipBuild
 )
 $ErrorActionPreference = 'Stop'
@@ -9,57 +9,131 @@ if (Get-Process -Name UV4 -ErrorAction SilentlyContinue) {
     throw 'Close Keil uVision (UV4.exe) first.'
 }
 
-$targets = @(
-    @{
-        Label  = 'AC5 (UVAC.dll)'
-        Target = Join-Path $KeilRoot 'UV4\UVAC.dll'
-        Backup = Join-Path $KeilRoot 'UV4\UVAC.Original.dll'
-        Hash   = 'EADB9D57E59C3564D19312B1DA18C7D601EF17C2DD7DEE43A0325E714ED7C1E7'
-    },
-    @{
-        Label  = 'AC6 (UvClang.dll)'
-        Target = Join-Path $KeilRoot 'ARM\ARMCLANG\bin\UvClang.dll'
-        Backup = Join-Path $KeilRoot 'ARM\ARMCLANG\bin\UvClang.Original.dll'
-        Hash   = '80B91CD7CEDEF1BB2963586078CCBE29FDADDFE783EAD131A1509B3C80BD376B'
+function Resolve-KeilRoot([string]$ExplicitRoot) {
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitRoot)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $ExplicitRoot 'UV4\UV4.exe'))) {
+            throw "Keil UV4.exe not found under specified KeilRoot '$ExplicitRoot'."
+        }
+        return $ExplicitRoot
     }
-)
+
+    $candidates = @(
+        "$env:LOCALAPPDATA\Keil_v5",
+        'C:\Keil_v5'
+    )
+
+    foreach ($regPath in @(
+        'HKLM:\SOFTWARE\WOW6432Node\Keil\Products\MDK',
+        'HKLM:\SOFTWARE\Keil\Products\MDK',
+        'HKCU:\SOFTWARE\Keil\Products\MDK'
+    )) {
+        if (Test-Path -LiteralPath $regPath) {
+            $mdkPath = (Get-ItemProperty -LiteralPath $regPath -Name Path -ErrorAction SilentlyContinue).Path
+            if ($mdkPath) {
+                $parent = Split-Path -Path $mdkPath -Parent
+                if ($parent -and ($candidates -notcontains $parent)) { $candidates += $parent }
+            }
+        }
+    }
+
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath (Join-Path $c 'UV4\UV4.exe'))) {
+            return $c
+        }
+    }
+
+    throw "Keil installation not found. Pass -KeilRoot (e.g. -KeilRoot 'C:\Keil_v5')."
+}
+
+$KeilRoot = Resolve-KeilRoot $KeilRoot
+$uv4Exe = Join-Path $KeilRoot 'UV4\UV4.exe'
+$uv4Version = (Get-Item -LiteralPath $uv4Exe).VersionInfo.FileVersion
+
+$srcDir = Join-Path $PSScriptRoot 'native\FastKeil.ClangdBridge'
+$manifestPath = Join-Path $srcDir 'keil-manifest.json'
+if (-not (Test-Path -LiteralPath $manifestPath)) {
+    throw "Manifest not found: $manifestPath"
+}
+$manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+
+# Collect known valid SHA-256 hashes per target relative path across all verified Keil versions
+$knownByRelPath = @{}
+foreach ($verEntry in $manifest.versions) {
+    foreach ($t in $verEntry.targets) {
+        $rel = $t.relativePath
+        if (-not $knownByRelPath.ContainsKey($rel)) {
+            $knownByRelPath[$rel] = @{
+                Label              = $t.label
+                RelativePath       = $rel
+                BackupRelativePath = $t.backupRelativePath
+                Matches            = @{}
+            }
+        }
+        $knownByRelPath[$rel].Matches[$t.sha256.ToUpperInvariant()] = @{
+            Version    = $verEntry.version
+            AbiProfile = $verEntry.abiProfile
+        }
+    }
+}
 
 # Pre-validate all existing targets before making any changes
 $present = @()
-foreach ($t in $targets) {
-    if (-not (Test-Path -LiteralPath $t.Target)) { continue }
-    $active = (Get-Item -LiteralPath $t.Target).VersionInfo.ProductName -eq 'FastKeil'
+foreach ($entry in $knownByRelPath.Values) {
+    $targetPath = Join-Path $KeilRoot $entry.RelativePath
+    $backupPath = Join-Path $KeilRoot $entry.BackupRelativePath
+    if (-not (Test-Path -LiteralPath $targetPath)) { continue }
+
+    $active = (Get-Item -LiteralPath $targetPath).VersionInfo.ProductName -eq 'FastKeil'
     if ($active) {
-        if (-not (Test-Path -LiteralPath $t.Backup) -or (Get-FileHash -LiteralPath $t.Backup).Hash -ne $t.Hash) {
-            throw "$($t.Label): Original backup missing or hash mismatch. No changes made."
+        if (-not (Test-Path -LiteralPath $backupPath)) {
+            throw "$($entry.Label): Original backup missing at '$backupPath'. No changes made."
         }
+        $origHash = (Get-FileHash -LiteralPath $backupPath -Algorithm SHA256).Hash.ToUpperInvariant()
+        if (-not $entry.Matches.ContainsKey($origHash)) {
+            throw "$($entry.Label): Original backup hash '$origHash' is not in keil-manifest.json (UV4 $uv4Version). No changes made."
+        }
+        $matched = $entry.Matches[$origHash]
     } else {
-        if ((Get-FileHash -LiteralPath $t.Target).Hash -ne $t.Hash -or (Test-Path -LiteralPath $t.Backup)) {
-            throw "$($t.Label): Unknown Keil version or unexpected backup present. No changes made."
+        if (Test-Path -LiteralPath $backupPath) {
+            throw "$($entry.Label): Unexpected backup present at '$backupPath'. No changes made."
         }
+        $origHash = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToUpperInvariant()
+        if (-not $entry.Matches.ContainsKey($origHash)) {
+            throw "$($entry.Label): Unverified Keil binary (UV4 $uv4Version, SHA256=$origHash). Add it to keil-manifest.json only after ABI verification. No changes made."
+        }
+        $matched = $entry.Matches[$origHash]
     }
-    $t.Active = $active
-    $present += $t
+
+    $present += @{
+        Label      = $entry.Label
+        Target     = $targetPath
+        Backup     = $backupPath
+        Hash       = $origHash
+        Active     = $active
+        Version    = $matched.Version
+        AbiProfile = $matched.AbiProfile
+    }
 }
 
 if ($present.Count -eq 0) {
     throw "No Keil UVAC.dll or UvClang.dll found under '$KeilRoot'."
 }
 
+Write-Output "Detected Keil root: $KeilRoot (UV4 $uv4Version)"
+
 if ($Mode -eq 'Restore') {
     foreach ($t in $present) {
         if ($t.Active) {
             [IO.File]::Replace($t.Backup, $t.Target, [NullString]::Value)
         }
-        if ((Get-FileHash -LiteralPath $t.Target).Hash -ne $t.Hash) {
+        if ((Get-FileHash -LiteralPath $t.Target -Algorithm SHA256).Hash.ToUpperInvariant() -ne $t.Hash) {
             throw "$($t.Label): Restore hash verification failed."
         }
-        Write-Output "$($t.Label): Original restored and verified."
+        Write-Output "$($t.Label): Original restored and verified (MDK $($t.Version))."
     }
     return
 }
 
-$srcDir = Join-Path $PSScriptRoot 'native\FastKeil.ClangdBridge'
 $buildDir = Join-Path $srcDir 'build'
 $builtDll = Join-Path $buildDir 'FastKeil.ClangdBridge.dll'
 
@@ -98,7 +172,7 @@ foreach ($t in $present) {
         } else {
             [IO.File]::Replace($stage, $t.Target, $t.Backup)
         }
-        Write-Output "$($t.Label): FastKeil Clangd Bridge enabled."
+        Write-Output "$($t.Label): FastKeil Clangd Bridge enabled (MDK $($t.Version), abi=$($t.AbiProfile))."
     } finally {
         if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force }
     }

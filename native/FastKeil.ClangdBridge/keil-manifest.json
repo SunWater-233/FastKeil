@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "notes": "Verified Keil MDK target binaries supported by FastKeil.ClangdBridge. Add new Keil versions only after verifying UV4.exe STL ABI and TUData layout.",
+  "versions": [
+    {
+      "version": "5.33.0.0",
+      "abiProfile": "v533",
+      "targets": [
+        {
+          "label": "AC5 (UVAC.dll)",
+          "relativePath": "UV4\\UVAC.dll",
+          "backupRelativePath": "UV4\\UVAC.Original.dll",
+          "sha256": "F2D5CE3FB713B4F3B8E51879E9A8D3DBD111B6A650FECD49F4684E78E8686EE9"
+        },
+        {
+          "label": "AC6 (UvClang.dll)",
+          "relativePath": "ARM\\ARMCLANG\\bin\\UvClang.dll",
+          "backupRelativePath": "ARM\\ARMCLANG\\bin\\UvClang.Original.dll",
+          "sha256": "EC8E6E822F0C0D27AB300A6C7D2579C4266F617D98681807F473C3CA904C3038"
+        }
+      ]
+    },
+    {
+      "version": "5.43.1.0",
+      "abiProfile": "v543",
+      "targets": [
+        {
+          "label": "AC5 (UVAC.dll)",
+          "relativePath": "UV4\\UVAC.dll",
+          "backupRelativePath": "UV4\\UVAC.Original.dll",
+          "sha256": "EADB9D57E59C3564D19312B1DA18C7D601EF17C2DD7DEE43A0325E714ED7C1E7"
+        },
+        {
+          "label": "AC6 (UvClang.dll)",
+          "relativePath": "ARM\\ARMCLANG\\bin\\UvClang.dll",
+          "backupRelativePath": "ARM\\ARMCLANG\\bin\\UvClang.Original.dll",
+          "sha256": "80B91CD7CEDEF1BB2963586078CCBE29FDADDFE783EAD131A1509B3C80BD376B"
+        }
+      ]
+    }
+  ]
+}

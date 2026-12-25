@@ -132,6 +132,9 @@ ConfigManager& ConfigManager::Instance() {
 }
 
 void ConfigManager::Initialize(HMODULE selfModule) {
+    if (initialized_) return;
+    initialized_ = true;
+
     wchar_t buf[MAX_PATH * 4]{};
     if (GetModuleFileNameW(selfModule, buf, static_cast<DWORD>(std::size(buf))) > 0) {
         std::wstring dllPath = buf;
@@ -180,8 +183,9 @@ void ConfigManager::Initialize(HMODULE selfModule) {
     LoadUvccIgnoreRules();
     EnsureArmccCompatHeader();
 
-    LogMsg(1, "FastKeil.ClangdBridge initialized: isUvClang=%d clangd='%s' uv4Dir='%s'",
+    LogMsg(1, "FastKeil.ClangdBridge initialized: isUvClang=%d abiProfile='%s' clangd='%s' uv4Dir='%s'",
            cfg_.isUvClang ? 1 : 0,
+           cfg_.abiProfile.c_str(),
            WideToUtf8(cfg_.clangdPath).c_str(),
            WideToUtf8(cfg_.uv4Dir).c_str());
 }
@@ -189,30 +193,41 @@ void ConfigManager::Initialize(HMODULE selfModule) {
 void ConfigManager::LoadIniSettings() {
     std::wstring iniPath = cfg_.dataDir + L"\\clangd-bridge.ini";
     std::string content;
-    if (!ReadWholeFileW(iniPath, content)) return;
-
-    size_t pos = 0;
-    while (pos < content.size()) {
-        size_t nl = content.find('\n', pos);
-        if (nl == std::string::npos) nl = content.size();
-        std::string line = TrimAscii(std::string_view(content).substr(pos, nl - pos));
-        pos = nl + 1;
-        if (line.empty() || line[0] == ';' || line[0] == '#' || line[0] == '[') continue;
-        size_t eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string key = ToLowerAscii(TrimAscii(std::string_view(line).substr(0, eq)));
-        std::string val = TrimAscii(std::string_view(line).substr(eq + 1));
-        if (key == "clangd_path" && !val.empty()) {
-            cfg_.clangdPath = Utf8ToWide(val);
-        } else if (key == "log_level") {
-            cfg_.logLevel = std::atoi(val.c_str());
-        } else if (key == "snippets_enabled") {
-            cfg_.snippetsEnabled = (std::atoi(val.c_str()) != 0);
-        } else if (key == "auto_retrigger_completion") {
-            cfg_.autoRetriggerCompletion = (std::atoi(val.c_str()) != 0);
-        } else if (key == "extra_flags" && !val.empty()) {
-            cfg_.extraUserFlags = ParseExtraFlags(val.c_str());
+    if (ReadWholeFileW(iniPath, content)) {
+        size_t pos = 0;
+        while (pos < content.size()) {
+            size_t nl = content.find('\n', pos);
+            if (nl == std::string::npos) nl = content.size();
+            std::string line = TrimAscii(std::string_view(content).substr(pos, nl - pos));
+            pos = nl + 1;
+            if (line.empty() || line[0] == ';' || line[0] == '#' || line[0] == '[') continue;
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string key = ToLowerAscii(TrimAscii(std::string_view(line).substr(0, eq)));
+            std::string val = TrimAscii(std::string_view(line).substr(eq + 1));
+            if (key == "clangd_path" && !val.empty()) {
+                cfg_.clangdPath = Utf8ToWide(val);
+            } else if (key == "log_level") {
+                cfg_.logLevel = std::atoi(val.c_str());
+            } else if (key == "snippets_enabled") {
+                cfg_.snippetsEnabled = (std::atoi(val.c_str()) != 0);
+            } else if (key == "auto_retrigger_completion") {
+                cfg_.autoRetriggerCompletion = (std::atoi(val.c_str()) != 0);
+            } else if (key == "auto_function_parens") {
+                cfg_.autoFunctionParens = (std::atoi(val.c_str()) != 0);
+            } else if (key == "abi_profile" && !val.empty()) {
+                cfg_.abiProfile = ToLowerAscii(val);
+            } else if (key == "extra_flags" && !val.empty()) {
+                cfg_.extraUserFlags = ParseExtraFlags(val.c_str());
+            }
         }
+    }
+
+    // Environment variable override for testing or forced ABI probing
+    wchar_t envAbi[64]{};
+    if (GetEnvironmentVariableW(L"FASTKEIL_KEIL_ABI", envAbi, static_cast<DWORD>(std::size(envAbi))) > 0) {
+        std::string v = ToLowerAscii(TrimAscii(WideToUtf8(envAbi)));
+        if (!v.empty()) cfg_.abiProfile = std::move(v);
     }
 }
 
