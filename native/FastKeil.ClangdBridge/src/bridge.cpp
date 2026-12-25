@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -41,6 +42,16 @@ struct TUObject {
     bool lastBufferWasAcp = false;
     bool isSyntax = false;
 
+    // Cached compiler args from latest GetCodeCompletion/CheckSyntax for smart auto-retrigger
+    std::wstring cachedFilePathW;
+    std::wstring cachedPrjPathW;
+    uint32_t cachedCompilerFlags = 0;
+    std::string cachedDefines;
+    std::string cachedIncludePaths;
+    std::string cachedPreIncludes;
+    std::string cachedExtraFlags;
+    bool hasCachedArgs = false;
+
     TUObject() {
         data.hMutex = CreateMutexW(nullptr, FALSE, nullptr);
         data.pDepsVector = &deps;
@@ -60,6 +71,8 @@ struct CompletionTask {
     std::string uri;
     uint32_t line = 0;
     uint32_t column = 0;
+    uint32_t caretLine = 0;
+    uint32_t caretCol = 0;
     int32_t actionKind = 0;
     char triggerChar = 0;
     char listSeparator = ' ';
@@ -69,6 +82,11 @@ struct CompletionTask {
     std::string preIncludes;
     std::string extraFlags;
     std::string currentWord;
+    std::string typedPrefix;
+    bool injectedPrefix = false;
+    bool isDirectPopup = false;
+    HWND targetHwnd = nullptr;
+    LRESULT expectedPos = 0;
     std::vector<UnsavedCopy> unsaved;
     std::shared_ptr<std::atomic<bool>> doneFlag;
 };
@@ -180,6 +198,9 @@ public:
         if (initialized_) return;
 
         ConfigManager::Instance().Initialize(g_selfModule);
+        SnippetExpander::Instance().SetDirectCompletionCallbacks(
+            [this]() { return hasAnyTu_.load(); },
+            [this](DirectCompletionRequest&& req) { ScheduleDirectScintillaCompletion(std::move(req)); });
         SnippetExpander::Instance().InstallOnCurrentThread();
         stopWorkers_.store(false);
         ccThread_ = std::thread(&BridgeManager::CompletionWorkerLoop, this);
@@ -224,6 +245,7 @@ public:
             } else {
                 tu = it->second;
             }
+            hasAnyTu_.store(true);
         }
 
         // Match original UVAC.dll 0x1001d5c0 reset behavior
@@ -267,6 +289,8 @@ public:
         task->uri = PathWideToFileUri(task->filePathW);
         task->line = tu->data.line;
         task->column = tu->data.column;
+        task->caretLine = tu->data.caretLine;
+        task->caretCol = tu->data.caretCol;
         task->actionKind = tu->data.actionKind;
         task->triggerChar = tu->data.triggerChar;
         task->listSeparator = tu->data.listSeparator ? tu->data.listSeparator : ' ';
@@ -278,7 +302,49 @@ public:
         task->currentWord = tu->data.currentWord;
         ReleaseMutex(tu->data.hMutex);
 
+        // Cache latest compiler flags & bind active Scintilla HWND -> file key for smart retrigger
+        {
+            std::lock_guard<std::mutex> lk(tuMu_);
+            tu->cachedFilePathW = task->filePathW;
+            tu->cachedPrjPathW = task->prjPathW;
+            tu->cachedCompilerFlags = task->compilerFlags;
+            tu->cachedDefines = task->defines;
+            tu->cachedIncludePaths = task->includePaths;
+            tu->cachedPreIncludes = task->preIncludes;
+            tu->cachedExtraFlags = task->extraFlags;
+            tu->hasCachedArgs = true;
+            HWND focus = GetFocus();
+            if (IsScintillaHwnd(focus)) {
+                hwndToKey_[focus] = keyW;
+            }
+        }
+
+        // Read the real typed identifier from the active Scintilla editor on the UI thread,
+        // because UV4.exe truncates unsaved[0] BEFORE the identifier (padTrailing=1) for actionKind=1!
+        if (task->actionKind == 1 || task->actionKind == 2) {
+            task->typedPrefix = ReadTypedIdentifierFromFocusScintilla();
+        }
+
         SnapshotUnsaved(unsavedVec, task->unsaved);
+
+        // If UV4 truncated the target buffer at wordStart (padTrailing=1) and we captured the
+        // typed prefix (e.g. "HAL" or "HAL_G"), restore it at the end of the truncated buffer
+        // so clangd filters in native C++ (~10-35 ms) instead of dumping 14,500+ empty-prefix items!
+        if (!task->typedPrefix.empty()) {
+            for (auto& u : task->unsaved) {
+                if (_stricmp(u.uri.c_str(), task->uri.c_str()) == 0 && u.padTrailing) {
+                    // SnapshotUnsaved appended "  " when padTrailing was set; replace it with typedPrefix
+                    if (u.rawBytes.size() >= 2 &&
+                        u.rawBytes[u.rawBytes.size() - 2] == ' ' &&
+                        u.rawBytes[u.rawBytes.size() - 1] == ' ') {
+                        u.rawBytes.resize(u.rawBytes.size() - 2);
+                    }
+                    u.rawBytes.append(task->typedPrefix);
+                    task->injectedPrefix = true;
+                    break;
+                }
+            }
+        }
 
         {
             std::lock_guard<std::mutex> lk(ccQueueMu_);
@@ -321,6 +387,18 @@ public:
         tu->data.needReparse = 0;
         ReleaseMutex(tu->data.hMutex);
 
+        {
+            std::lock_guard<std::mutex> lk(tuMu_);
+            tu->cachedFilePathW = task->filePathW;
+            tu->cachedPrjPathW = task->prjPathW;
+            tu->cachedCompilerFlags = task->compilerFlags;
+            tu->cachedDefines = task->defines;
+            tu->cachedIncludePaths = task->includePaths;
+            tu->cachedPreIncludes = task->preIncludes;
+            tu->cachedExtraFlags = task->extraFlags;
+            tu->hasCachedArgs = true;
+        }
+
         SnapshotUnsaved(unsavedVec, task->unsaved);
 
         {
@@ -340,8 +418,56 @@ public:
             std::lock_guard<std::mutex> lk(tuMu_);
             ccMap_.erase(keyW);
             syntaxMap_.erase(keyW);
+            for (auto it = hwndToKey_.begin(); it != hwndToKey_.end(); ) {
+                if (it->second == keyW) it = hwndToKey_.erase(it);
+                else ++it;
+            }
         }
         client_.CloseDocument(uri);
+    }
+
+    void ScheduleDirectScintillaCompletion(DirectCompletionRequest&& req) {
+        std::shared_ptr<TUObject> tu = FindTuForHwnd(req.hwnd);
+        if (!tu) return;
+
+        auto task = std::make_shared<CompletionTask>();
+        task->tu = tu;
+        task->doneFlag = std::make_shared<std::atomic<bool>>(false);
+        task->isDirectPopup = true;
+        task->targetHwnd = req.hwnd;
+        task->expectedPos = req.caretPos;
+        task->line = req.line1;
+        task->column = req.col1;
+        task->caretLine = req.line1;
+        task->caretCol = req.col1;
+        task->actionKind = 1;
+        task->listSeparator = req.listSeparator;
+        task->typedPrefix = std::move(req.typedPrefix);
+
+        {
+            std::lock_guard<std::mutex> lk(tuMu_);
+            if (!tu->hasCachedArgs) return;
+            task->filePathW = tu->cachedFilePathW;
+            task->prjPathW = tu->cachedPrjPathW;
+            task->uri = tu->uri;
+            task->compilerFlags = tu->cachedCompilerFlags;
+            task->defines = tu->cachedDefines;
+            task->includePaths = tu->cachedIncludePaths;
+            task->preIncludes = tu->cachedPreIncludes;
+            task->extraFlags = tu->cachedExtraFlags;
+        }
+
+        UnsavedCopy copy;
+        copy.pathW = task->filePathW;
+        copy.uri = task->uri;
+        copy.rawBytes = std::move(req.rawBuffer);
+        task->unsaved.push_back(std::move(copy));
+
+        {
+            std::lock_guard<std::mutex> lk(ccQueueMu_);
+            pendingCcTask_ = task;
+        }
+        ccQueueCv_.notify_one();
     }
 
     void RegisterProject(const char* prjPath, const std::vector<std::string>* fileList) {
@@ -381,6 +507,8 @@ private:
             std::lock_guard<std::mutex> lk(tuMu_);
             ccMap_.clear();
             syntaxMap_.clear();
+            hwndToKey_.clear();
+            hasAnyTu_.store(false);
         }
         initialized_ = false;
         LogMsg(1, "BridgeManager shut down cleanly.");
@@ -508,13 +636,50 @@ private:
             PublishedDiagnostics warmup;
             client_.WaitForDiagnostics(task.uri, seqBefore, docVer, 2500, warmup);
         }
-        LspPos pos = MapKeilPosToLspUtf8(rawBuf, wasAcp, task.line, task.column);
+        uint32_t queryLine = task.line;
+        uint32_t queryCol = task.column;
+        if (task.injectedPrefix && !task.typedPrefix.empty()) {
+            // Target buffer ends right at the end of typedPrefix on task.line
+            size_t lastNl = rawBuf.rfind('\n');
+            size_t lastLineStart = (lastNl == std::string::npos) ? 0 : (lastNl + 1);
+            size_t lastLineLen = rawBuf.size() - lastLineStart;
+            queryCol = static_cast<uint32_t>(lastLineLen + 1);
+        } else if (task.actionKind == 1 && task.caretLine == task.line && task.caretCol > task.column) {
+            // Non-truncated buffer: verify identifier chars exist from column..caretCol
+            size_t lineStart = 0;
+            uint32_t curLine = 1;
+            while (curLine < task.line && lineStart < rawBuf.size()) {
+                size_t nl = rawBuf.find('\n', lineStart);
+                if (nl == std::string::npos) { lineStart = rawBuf.size(); break; }
+                lineStart = nl + 1;
+                ++curLine;
+            }
+            if (curLine == task.line) {
+                size_t lineEnd = rawBuf.find('\n', lineStart);
+                if (lineEnd == std::string::npos) lineEnd = rawBuf.size();
+                if (lineEnd > lineStart && rawBuf[lineEnd - 1] == '\r') --lineEnd;
+                size_t lineLen = lineEnd - lineStart;
+                size_t startOff = task.column > 0 ? static_cast<size_t>(task.column - 1) : 0;
+                size_t endOff = task.caretCol > 0 ? static_cast<size_t>(task.caretCol - 1) : 0;
+                if (endOff > startOff && endOff <= lineLen) {
+                    bool allIdent = true;
+                    for (size_t i = startOff; i < endOff; ++i) {
+                        unsigned char ch = static_cast<unsigned char>(rawBuf[lineStart + i]);
+                        if (!(std::isalnum(ch) || ch == '_')) { allIdent = false; break; }
+                    }
+                    if (allIdent) {
+                        queryCol = task.caretCol;
+                    }
+                }
+            }
+        }
+        LspPos pos = MapKeilPosToLspUtf8(rawBuf, wasAcp, queryLine, queryCol);
 
         if (task.actionKind == 1 || task.actionKind == 2 || task.actionKind == 3) {
             JsonValue res;
-            bool ok = client_.RequestCompletion(task.uri, pos.line, pos.character, task.triggerChar, 4000, res);
+            bool ok = client_.RequestCompletion(task.uri, pos.line, pos.character, task.triggerChar, 5000, res);
 
-            std::set<std::string> sortedItems;
+            std::vector<std::string> sortedItems;
             const JsonValue* itemsArr = nullptr;
             if (ok) {
                 if (res.IsArray()) itemsArr = &res;
@@ -522,15 +687,56 @@ private:
             }
 
             if (itemsArr && itemsArr->IsArray()) {
+                sortedItems.reserve(itemsArr->arrVal.size());
                 for (const auto& it : itemsArr->arrVal) {
                     std::string formatted = FormatCompletionItem(it);
                     if (!formatted.empty()) {
-                        sortedItems.insert(std::move(formatted));
+                        sortedItems.push_back(std::move(formatted));
                     }
                 }
+                std::sort(sortedItems.begin(), sortedItems.end());
+                sortedItems.erase(std::unique(sortedItems.begin(), sortedItems.end()), sortedItems.end());
+            }
+
+            if (task.isDirectPopup) {
+                std::vector<std::string> filtered;
+                filtered.reserve(sortedItems.size());
+                for (const auto& s : sortedItems) {
+                    if (s.size() >= task.typedPrefix.size() &&
+                        _strnicmp(s.c_str(), task.typedPrefix.c_str(), task.typedPrefix.size()) == 0) {
+                        filtered.push_back(s);
+                    }
+                }
+                bool suppress = filtered.empty();
+                if (filtered.size() == 1) {
+                    std::string_view bare = filtered[0];
+                    size_t q = bare.find('?');
+                    if (q != std::string_view::npos) bare = bare.substr(0, q);
+                    if (bare == task.typedPrefix) suppress = true;
+                }
+                auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+                LogMsg(2, "DirectRetrigger prefix='%s' (%s:%u:%u) -> %zu/%zu items in %lld ms",
+                       task.typedPrefix.c_str(), WideToUtf8(task.filePathW).c_str(),
+                       queryLine, queryCol, filtered.size(), sortedItems.size(), static_cast<long long>(ms));
+                if (!suppress) {
+                    std::string directJoined;
+                    size_t bytes = 0;
+                    for (const auto& s : filtered) bytes += s.size() + 1;
+                    directJoined.reserve(bytes);
+                    for (const auto& s : filtered) {
+                        if (!directJoined.empty()) directJoined.push_back(task.listSeparator);
+                        directJoined.append(s);
+                    }
+                    SnippetExpander::Instance().PostDirectPopup(
+                        task.targetHwnd, task.expectedPos, task.typedPrefix.size(), std::move(directJoined));
+                }
+                return;
             }
 
             std::string joined;
+            size_t totalBytes = 0;
+            for (const auto& s : sortedItems) totalBytes += s.size() + 1;
+            joined.reserve(totalBytes);
             for (const auto& s : sortedItems) {
                 if (!joined.empty()) joined.push_back(task.listSeparator);
                 joined.append(s);
@@ -549,8 +755,10 @@ private:
             ReleaseMutex(task.tu->data.hMutex);
 
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-            LogMsg(2, "Completion action=%d (%s:%u:%u) -> %zu items in %lld ms",
-                   task.actionKind, WideToUtf8(task.filePathW).c_str(), task.line, task.column,
+            LogMsg(2, "Completion action=%d prefix='%s' inj=%d (%s:%u:%u q=%u:%u) -> %zu items in %lld ms",
+                   task.actionKind, task.typedPrefix.c_str(), task.injectedPrefix ? 1 : 0,
+                   WideToUtf8(task.filePathW).c_str(),
+                   task.line, task.column, queryLine, queryCol,
                    sortedItems.size(), static_cast<long long>(ms));
 
             NotifyCompletionDone(task.tu, false);
@@ -731,15 +939,59 @@ private:
         }
     }
 
+    std::shared_ptr<TUObject> FindTuForHwnd(HWND hwnd) {
+        std::wstring title = ReadScintillaWindowTitle(hwnd);
+        std::wstring titleBase = title;
+        size_t sl = titleBase.find_last_of(L"\\/");
+        if (sl != std::wstring::npos) titleBase = titleBase.substr(sl + 1);
+        if (!titleBase.empty()) {
+            CharLowerBuffW(titleBase.data(), static_cast<DWORD>(titleBase.size()));
+        }
+
+        std::lock_guard<std::mutex> lk(tuMu_);
+        auto pickByKey = [&](const std::wstring& k) -> std::shared_ptr<TUObject> {
+            auto it1 = ccMap_.find(k);
+            if (it1 != ccMap_.end() && it1->second->hasCachedArgs) return it1->second;
+            auto it2 = syntaxMap_.find(k);
+            if (it2 != syntaxMap_.end() && it2->second->hasCachedArgs) return it2->second;
+            return nullptr;
+        };
+
+        auto hit = hwndToKey_.find(hwnd);
+        if (hit != hwndToKey_.end()) {
+            if (auto found = pickByKey(hit->second)) return found;
+        }
+
+        if (!titleBase.empty()) {
+            auto matchMap = [&](const std::map<std::wstring, std::shared_ptr<TUObject>>& m) -> std::shared_ptr<TUObject> {
+                for (const auto& [k, obj] : m) {
+                    if (!obj->hasCachedArgs) continue;
+                    size_t p = k.find_last_of(L"\\/");
+                    std::wstring_view base = (p == std::wstring::npos) ? std::wstring_view(k) : std::wstring_view(k).substr(p + 1);
+                    if (base == titleBase) {
+                        hwndToKey_[hwnd] = k;
+                        return obj;
+                    }
+                }
+                return nullptr;
+            };
+            if (auto found = matchMap(ccMap_)) return found;
+            if (auto found = matchMap(syntaxMap_)) return found;
+        }
+        return nullptr;
+    }
+
     std::mutex stateMu_;
     bool initialized_ = false;
     std::atomic<bool> stopWorkers_{ false };
+    std::atomic<bool> hasAnyTu_{ false };
 
     ClangdClient client_;
 
     std::mutex tuMu_;
     std::map<std::wstring, std::shared_ptr<TUObject>> ccMap_;
     std::map<std::wstring, std::shared_ptr<TUObject>> syntaxMap_;
+    std::map<HWND, std::wstring> hwndToKey_;
 
     std::mutex ccQueueMu_;
     std::condition_variable ccQueueCv_;

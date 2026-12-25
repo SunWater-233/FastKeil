@@ -129,10 +129,11 @@ bool ClangdClient::StartProcessLocked(const std::wstring& compileCommandsDirW) {
     std::wstring cmd = L"\"" + clangdExe + L"\""
         L" --pch-storage=memory"
         L" --header-insertion=never"
-        L" --completion-style=detailed"
+        L" --completion-style=bundled"
+        L" --all-scopes-completion=false"
         L" --background-index"
         L" --clang-tidy=false"
-        L" --limit-results=250"
+        L" --limit-results=1000"
         L" --log=error";
     if (!compileCommandsDirW.empty()) {
         cmd += L" --compile-commands-dir=\"" + compileCommandsDirW + L"\"";

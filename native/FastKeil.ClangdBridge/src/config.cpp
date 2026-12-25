@@ -208,6 +208,8 @@ void ConfigManager::LoadIniSettings() {
             cfg_.logLevel = std::atoi(val.c_str());
         } else if (key == "snippets_enabled") {
             cfg_.snippetsEnabled = (std::atoi(val.c_str()) != 0);
+        } else if (key == "auto_retrigger_completion") {
+            cfg_.autoRetriggerCompletion = (std::atoi(val.c_str()) != 0);
         } else if (key == "extra_flags" && !val.empty()) {
             cfg_.extraUserFlags = ParseExtraFlags(val.c_str());
         }

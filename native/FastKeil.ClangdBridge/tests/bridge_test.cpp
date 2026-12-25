@@ -304,6 +304,43 @@ int main() {
         std::printf("[PASS] C/C++ Snippet expansion templates (if/while/switch/...)!\n");
     }
 
+    // --- TEST 6: Prefix completion (actionKind=1 with column at word start, caretCol at word end) ---
+    {
+        std::string prefixCode =
+            "#include \"my_hal.h\"\n"
+            "void test_func(GPIO_TypeDef* gpio) {\n"
+            "    HAL_G\n"
+            "}\n";
+        std::vector<fk::UvUnsavedFile> unsavedPrefix = {
+            { mainPathAcp.c_str(), prefixCode.data(), static_cast<uint32_t>(prefixCode.size()), 0, {} }
+        };
+        ccData = pCreateTU(1, mainPathAcp.c_str(), prjPathAcp.c_str());
+        ccData->callback = MockUvCallback;
+        ccData->line = 3;
+        ccData->column = 5;     // start of "HAL_G"
+        ccData->caretLine = 3;
+        ccData->caretCol = 10;  // end of "HAL_G"
+        ccData->listSeparator = ' ';
+        ccData->triggerChar = 0;
+        ccData->defines = defPacked.c_str();
+        ccData->includePaths = incPacked.c_str();
+
+        prevCc = g_ccCount.load();
+        pGetCC(mainPathAcp.c_str(), &unsavedPrefix);
+        {
+            std::unique_lock<std::mutex> lk(g_cbMu);
+            if (!g_cbCv.wait_for(lk, std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; })) {
+                std::printf("FAIL: Timed out waiting for actionKind=1 prefix completion\n");
+                return 1;
+            }
+        }
+        if (g_lastCompletion.find("HAL_GPIO_WritePin?1") == std::string::npos) {
+            std::printf("FAIL: Expected HAL_GPIO_WritePin?1 in prefix completion, got '%s'\n", g_lastCompletion.c_str());
+            return 1;
+        }
+        std::printf("[PASS] actionKind=1 prefix completion (HAL_G -> HAL_GPIO_WritePin?1)!\n");
+    }
+
     // --- Clean teardown ---
     pRemove(mainPathAcp.c_str());
     pInitDll(2, nullptr, nullptr, nullptr);
