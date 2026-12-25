@@ -1,0 +1,16 @@
+LIBRARY "UVAC"
+EXPORTS
+    CheckSyntax              @1
+    CreateTransUnit          @2
+    FuncAvail                @3
+    GetCodeCompletion        @4
+    InitDll                  @5
+    Remove                   @6
+    closePrj                 @7
+    createDirtyTransUnits    @8
+    getBrowseInfo            @9
+    getIndexCont             @10
+    openPrj                  @11
+    populatePrj              @12
+    refreshIndexer           @13
+    updateDep                @14
