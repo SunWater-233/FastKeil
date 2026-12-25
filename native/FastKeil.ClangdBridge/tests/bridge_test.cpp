@@ -731,6 +731,57 @@ int main() {
         std::printf("[PASS] End-to-end Win32 Scintilla AutoC hook inserts '()' and centers caret!\n");
     }
 
+    // --- TEST 12: C/C++ control-flow keywords (if/while/for/switch) appear in real clangd completion ---
+    {
+        auto queryKeyword = [&](const char* prefix, const char* expectedToken) -> bool {
+            std::string kwCode =
+                "#include \"my_hal.h\"\n"
+                "void test_func(GPIO_TypeDef* gpio) {\n"
+                "    " + std::string(prefix) + "\n"
+                "}\n";
+            std::vector<fk::abi::v543::UvUnsavedFile> unsavedKw = {
+                { mainPathAcp.c_str(), kwCode.data(), static_cast<uint32_t>(kwCode.size()), 0, {} }
+            };
+            fk::abi::v543::TUData* kwTu = pCreateTU(1, mainPathAcp.c_str(), prjPathAcp.c_str());
+            kwTu->callback = MockUvCallback;
+            kwTu->line = 3;
+            kwTu->column = 5;
+            kwTu->caretLine = 3;
+            kwTu->caretCol = static_cast<uint32_t>(5 + std::strlen(prefix));
+            kwTu->listSeparator = ' ';
+            kwTu->triggerChar = 0;
+            kwTu->defines = defPacked.c_str();
+            kwTu->includePaths = incPacked.c_str();
+
+            int prev = g_ccCount.load();
+            pGetCC(mainPathAcp.c_str(), &unsavedKw);
+            {
+                std::unique_lock<std::mutex> lk(g_cbMu);
+                if (!g_cbCv.wait_for(lk, std::chrono::seconds(5), [&] { return g_ccCount.load() > prev; })) {
+                    std::printf("FAIL: Timed out waiting for keyword completion '%s'\n", prefix);
+                    return false;
+                }
+            }
+            // Verify expectedToken appears as an exact space-delimited token (no '?1' or snippet noise)
+            std::string padded = " " + g_lastCompletion + " ";
+            std::string needle = std::string(" ") + expectedToken + " ";
+            if (padded.find(needle) == std::string::npos) {
+                std::printf("FAIL: Keyword completion for '%s' missing '%s', got '%s'\n",
+                            prefix, expectedToken, g_lastCompletion.c_str());
+                return false;
+            }
+            return true;
+        };
+
+        if (!queryKeyword("swi", "switch") ||
+            !queryKeyword("whi", "while") ||
+            !queryKeyword("for", "for") ||
+            !queryKeyword("if", "if")) {
+            return 1;
+        }
+        std::printf("[PASS] C control-flow keywords (switch/while/for/if) included in clangd completion!\n");
+    }
+
     // --- Clean teardown ---
     pRemove(mainPathAcp.c_str());
     pInitDll(2, nullptr, nullptr, nullptr);

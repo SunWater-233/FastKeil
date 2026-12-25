@@ -22,7 +22,7 @@ std::string ExtractCompletionBareName(const JsonValue& item) {
     while (!text.empty() && (text.front() == ' ' || static_cast<unsigned char>(text.front()) > 0x7F)) {
         text.erase(0, 1);
     }
-    size_t cut = text.find_first_of("(< \t\r\n");
+    size_t cut = text.find_first_of("(<$;: \t\r\n");
     if (cut != std::string::npos) text.resize(cut);
     return text;
 }

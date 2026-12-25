@@ -222,7 +222,10 @@ bool ClangdClient::StartProcessLocked(const std::wstring& compileCommandsDirW) {
     JsonValue textDoc = JsonValue::Object();
     JsonValue completion = JsonValue::Object();
     JsonValue compItem = JsonValue::Object();
-    compItem["snippetSupport"] = false;
+    // Enable snippetSupport so clangd includes C/C++ control-flow keyword patterns
+    // (if/while/for/switch/do/else/case/default/break/continue/return/sizeof/...).
+    // completion_service extracts bare identifiers and strips snippet placeholders.
+    compItem["snippetSupport"] = true;
     completion["completionItem"] = std::move(compItem);
     textDoc["completion"] = std::move(completion);
 
