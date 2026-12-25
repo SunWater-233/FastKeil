@@ -176,7 +176,7 @@ uint32_t ResolveCompletionQueryCol(std::string_view rawBuf,
                                    uint32_t caretLine1,
                                    uint32_t caretCol1,
                                    int32_t actionKind,
-                                   bool isDirectPopup,
+                                   bool columnAtCaret,
                                    bool injectedPrefix,
                                    std::string_view typedPrefix) {
     if (injectedPrefix && !typedPrefix.empty()) {
@@ -185,7 +185,7 @@ uint32_t ResolveCompletionQueryCol(std::string_view rawBuf,
         size_t lastLineLen = rawBuf.size() - lastLineStart;
         return static_cast<uint32_t>(lastLineLen + 1);
     }
-    if (actionKind != 1 || isDirectPopup) {
+    if (actionKind != 1 || columnAtCaret) {
         return col1;
     }
 

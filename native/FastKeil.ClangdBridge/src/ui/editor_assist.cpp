@@ -4,6 +4,7 @@
 #include "scintilla_bridge.h"
 
 #include <cctype>
+#include <cstring>
 
 namespace fk {
 
@@ -355,9 +356,6 @@ void EditorAssist::OnRetriggerTimer(HWND hwnd) {
     if (!sci::IsScintillaHwnd(hwnd) || sci::IsReadOnly(hwnd) || !sci::IsCppEditor(hwnd)) return;
     if (sci::HasSelection(hwnd)) return;
 
-    bool autoCActive = sci::IsAutoCActive(hwnd);
-    if (autoCActive && !fromDelete) return;
-
     LRESULT pos = sci::GetCurrentPos(hwnd);
     if (pos <= 0) return;
     LRESULT line0 = sci::GetLineFromPos(hwnd, pos);
@@ -389,6 +387,13 @@ void EditorAssist::OnRetriggerTimer(HWND hwnd) {
     if (wordStart > 0 && lineText[wordStart - 1] == '#') return;
 
     if (sci::IsForbiddenCppStyle(sci::GetStyleAt(hwnd, lineStart + static_cast<LRESULT>(wordStart)))) return;
+
+    // An open popup may still contain results for an earlier, shorter prefix.
+    // Preserve a matching selection, but let clangd retry an unmatched prefix.
+    if (!fromDelete && sci::IsAutoCActive(hwnd)) {
+        const auto selected = sci::GetAutoCSelectedWord(hwnd);
+        if (_strnicmp(selected.c_str(), typedPrefix.c_str(), wordLen) == 0) return;
+    }
 
     std::string fullBuf;
     if (!sci::ReadDocument(hwnd, fullBuf) || fullBuf.empty()) return;

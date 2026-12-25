@@ -306,6 +306,10 @@ void ConfigManager::EnsureArmccCompatHeader() {
         "#ifndef __ARMCC_VERSION\n"
         "#define __ARMCC_VERSION 5060960\n"
         "#endif\n"
+        // CMSIS guards ARMCC-only assembly function bodies with this macro.
+        "#ifndef __NO_EMBEDDED_ASM\n"
+        "#define __NO_EMBEDDED_ASM 1\n"
+        "#endif\n"
         "#ifndef __align\n"
         "#define __align(x) __attribute__((aligned(x)))\n"
         "#endif\n"
@@ -469,12 +473,11 @@ static std::string ResolveFlagPathUtf8(const std::string& rawAcp, const std::wst
     return WideToUtf8(NormalizePathWide(w));
 }
 
-static void AppendAc6Flags(const char* extraFlags,
-                           const std::wstring& baseDir,
-                           std::vector<std::string>& args,
-                           bool& hasTarget,
-                           bool& hasStd) {
-    auto rawTokens = ConfigManager::ParseExtraFlags(extraFlags);
+static void AppendExtraFlags(const std::vector<std::string>& rawTokens,
+                             const std::wstring& baseDir,
+                             std::vector<std::string>& args,
+                             bool& hasTarget,
+                             bool& hasStd) {
     for (size_t i = 0; i < rawTokens.size(); ++i) {
         const std::string& t = rawTokens[i];
         if (t == "-c" || t == "-save-temps" || t == "-MD" || t == "-MP" || t == "-MMD" ||
@@ -503,6 +506,11 @@ static void AppendAc6Flags(const char* extraFlags,
         if (t.rfind("--target=", 0) == 0) {
             hasTarget = true;
             args.push_back(AcpToUtf8(t));
+            continue;
+        }
+        if (t == "--c99" || t == "--c90") {
+            hasStd = true;
+            args.push_back(t == "--c99" ? "-std=c99" : "-std=c90");
             continue;
         }
         if (t.rfind("-std=", 0) == 0) {
@@ -574,17 +582,24 @@ std::vector<std::string> ConfigManager::BuildClangdArgs(
     args.push_back(isCpp ? "clang++" : "clang");
 
     const std::wstring baseDir = !prjPathW.empty() ? GetParentDirW(prjPathW) : GetParentDirW(filePathW);
-    const bool hasExtraFlags = (extraFlags && *extraFlags);
+    const auto tokens = ParseExtraFlags(extraFlags);
+    const auto macros = ParsePackedHexList(defines, true);
+    // UVAC also supplies extra flags, e.g. --c99 for ARM Compiler 5.
+    const bool isAc5 = !cfg_.isUvClang && (tokens.empty() ||
+        std::any_of(macros.begin(), macros.end(), [](const auto& m) {
+            return m == "__CC_ARM" || m.starts_with("__CC_ARM=");
+        }) || std::find(tokens.begin(), tokens.end(), "--c99") != tokens.end() ||
+              std::find(tokens.begin(), tokens.end(), "--c90") != tokens.end());
     bool hasTarget = false;
     bool hasStd = false;
 
-    if (hasExtraFlags) {
-        AppendAc6Flags(extraFlags, baseDir, args, hasTarget, hasStd);
+    if (!tokens.empty()) {
+        AppendExtraFlags(tokens, baseDir, args, hasTarget, hasStd);
     }
     if (!hasTarget) {
         args.push_back("--target=arm-none-eabi");
     }
-    if (!hasExtraFlags) {
+    if (isAc5) {
         AppendAc5Flags(cfg_, isCpp, hasStd, args);
     }
 
@@ -595,7 +610,7 @@ std::vector<std::string> ConfigManager::BuildClangdArgs(
             args.push_back(p);
         }
     }
-    for (const auto& def : ParsePackedHexList(defines, true)) {
+    for (const auto& def : macros) {
         args.push_back("-D" + AcpToUtf8(def));
     }
     for (const auto& dir : ParsePackedHexList(includePaths, false)) {

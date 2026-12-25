@@ -1,5 +1,6 @@
 #include "abi_adapter.h"
 #include "completion_service.h"
+#include "config.h"
 #include "editor_assist.h"
 #include "encoding.h"
 #include "keil_abi_v543.h"
@@ -8,6 +9,7 @@
 #include "scintilla_bridge.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -138,6 +140,22 @@ int main() {
     std::wstring headerPathW = incDirW + L"\\my_hal.h";
     std::wstring mainPathW = srcDirW + L"\\main.c";
     std::wstring prjPathW = rootW + L"\\测试工程.uvprojx";
+
+    // AC5 passes --c99 via the same extraFlags field used by AC6.
+    auto& config = fk::ConfigManager::Instance();
+    config.Initialize(dll);
+    const auto ac5Defines = PackHex({"__CC_ARM", "__ARMCC_VERSION=560000"});
+    auto args = config.BuildClangdArgs(mainPathW, prjPathW, 0, ac5Defines.c_str(), nullptr, nullptr, "--c99");
+    auto hasArg = [&](const std::string& s) { return std::find(args.begin(), args.end(), s) != args.end(); };
+    if (!hasArg("-std=c99") || hasArg("--c99") || !hasArg(fk::WideToUtf8(config.Config().compatHeader))) {
+        std::printf("FAIL: AC5 C99 arguments lost ARMCC compatibility\n");
+        return 1;
+    }
+    args = config.BuildClangdArgs(mainPathW, prjPathW, 0, nullptr, nullptr, nullptr, "--target=arm-arm-none-eabi -std=c11");
+    if (!hasArg("-std=c11") || hasArg("-nostdinc") || hasArg(fk::WideToUtf8(config.Config().compatHeader))) {
+        std::printf("FAIL: AC6 received AC5 compatibility flags\n");
+        return 1;
+    }
 
     const char* headerCode =
         "#pragma once\n"
@@ -596,6 +614,9 @@ int main() {
     {
         struct MockSciState {
             std::string buf;
+            std::string selected;
+            std::string popupList;
+            bool active = false;
             LRESULT caretPos = 0;
             LRESULT targetStart = 0;
             LRESULT targetEnd = 0;
@@ -613,8 +634,14 @@ int main() {
                 case 2010: return 11;           // SCI_GETSTYLEAT -> SCE_C_IDENTIFIER
                 case 2078: ++st->beginUndoCount; return 0; // SCI_BEGINUNDOACTION
                 case 2079: ++st->endUndoCount; return 0;   // SCI_ENDUNDOACTION
-                case 2100: ++st->popups; return 0; // SCI_AUTOCSHOW
-                case 2102: return 0;            // SCI_AUTOCACTIVE
+                case 2100:                      // SCI_AUTOCSHOW
+                    ++st->popups;
+                    st->popupList = reinterpret_cast<const char*>(lParam);
+                    return 0;
+                case 2102: return st->active;   // SCI_AUTOCACTIVE
+                case 2610:                      // SCI_AUTOCGETCURRENTTEXT
+                    if (lParam) std::memcpy(reinterpret_cast<char*>(lParam), st->selected.c_str(), st->selected.size() + 1);
+                    return static_cast<LRESULT>(st->selected.size());
                 case 2140: return 0;            // SCI_GETREADONLY
                 case 2143: return st->caretPos; // SCI_GETSELECTIONSTART
                 case 2145: return st->caretPos; // SCI_GETSELECTIONEND
@@ -626,6 +653,11 @@ int main() {
                 case 2160: st->caretPos = static_cast<LRESULT>(wParam); return 0; // SCI_SETSEL
                 case 2166: return 0;            // SCI_LINEFROMPOSITION
                 case 2167: return 0;            // SCI_POSITIONFROMLINE
+                case 2182:                      // SCI_GETTEXT
+                    if (wParam <= st->buf.size()) return 0;
+                    std::memcpy(reinterpret_cast<char*>(lParam), st->buf.c_str(), st->buf.size() + 1);
+                    return static_cast<LRESULT>(st->buf.size());
+                case 2183: return static_cast<LRESULT>(st->buf.size()); // SCI_GETTEXTLENGTH
                 case 2190: st->targetStart = static_cast<LRESULT>(wParam); return 0; // SCI_SETTARGETSTART
                 case 2192: st->targetEnd = static_cast<LRESULT>(wParam); return 0;   // SCI_SETTARGETEND
                 case 2194: {                    // SCI_REPLACETARGET
@@ -751,8 +783,55 @@ int main() {
             return 1;
         }
         std::printf("[PASS] Popup checks document, cancellation and typed prefix\n");
+        // Leave the DLL's own hook in charge of the retrigger timer.
+        assist.Uninstall();
 
-        fk::EditorAssist::Instance().Uninstall();
+        // The focused buffer has an unsaved function and a newer prefix than UV4's snapshot.
+        st.buf = "static _Bool Sewrvo_SpinTo(float rad) { return rad > 0; } void run(void) {\t\tSew";
+        st.caretPos = static_cast<LRESULT>(st.buf.size());
+        auto* live = pCreateTU(1, mainPathAcp.c_str(), prjPathAcp.c_str());
+        live->callback = MockUvCallback;
+        live->line = live->caretLine = 1;
+        live->column = static_cast<uint32_t>(st.caretPos - 2);
+        live->caretCol = live->column + 3;
+        live->defines = ac5Defines.c_str();
+        live->extraFlags = "--c99";
+        prevCc = g_ccCount.load();
+        pGetCC(mainPathAcp.c_str(), &unsaved);
+        {
+            std::unique_lock<std::mutex> lk(g_cbMu);
+            if (!g_cbCv.wait_for(lk, std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; }) ||
+                g_lastCompletion.find("Sewrvo_SpinTo?1") == std::string::npos) {
+                std::printf("FAIL: live Sew prefix did not complete the unsaved function\n");
+                return 1;
+            }
+        }
+
+        // An unrelated open list must not suppress a fresh query. Keep a matching selection.
+        st.active = true;
+        auto typeW = [&](DWORD timeoutMs) {
+            const int before = st.popups;
+            const auto deadline = GetTickCount64() + timeoutMs;
+            PostMessageA(sciHwnd, WM_CHAR, 'w', 0);
+            do {
+                pumpMessages();
+                if (st.popups != before) return true;
+                Sleep(5);
+            } while (GetTickCount64() < deadline);
+            return false;
+        };
+        st.selected = "SERVO_MAX_DUTY";
+        if (!typeW(3000) || st.popupList != "Sewrvo_SpinTo?1") {
+            std::printf("FAIL: stale completion list blocked the new prefix\n");
+            return 1;
+        }
+        st.selected = "Sewrvo_SpinTo";
+        if (typeW(300)) {
+            std::printf("FAIL: matching selection needlessly retriggered\n");
+            return 1;
+        }
+        std::printf("[PASS] Live AC5 function completion and stale popup refresh\n");
+
         g_mockSci = nullptr;
         DestroyWindow(sciHwnd);
         DestroyWindow(parentHwnd);

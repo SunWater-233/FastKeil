@@ -70,6 +70,7 @@ private:
         std::string currentWord;
         std::string typedPrefix;
         bool injectedPrefix = false;
+        bool columnAtCaret = false;
         bool isDirectPopup = false;
         HWND targetHwnd = nullptr;
         LRESULT expectedPos = 0;

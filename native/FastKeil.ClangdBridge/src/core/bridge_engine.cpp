@@ -206,36 +206,35 @@ const char* BridgeEngine::ScheduleCodeCompletion(const char* filePathAcp, const 
 
     task->unsaved = adapter->UnpackUnsavedFiles(rawUnsavedVec);
 
-    // When UV4 truncates unsaved[0] at '.' / '>' (padTrailing=1), prefer the full live
-    // Scintilla buffer on the UI thread so clangd never overwrites CheckSyntax's full AST
-    // with a half-truncated buffer. Fall back to prefix injection when running headless.
-    for (auto& u : task->unsaved) {
-        if (_stricmp(u.uri.c_str(), task->uri.c_str()) != 0 || !u.padTrailing) continue;
-        bool replacedWithFull = false;
-        if (focusIsSci) {
-            LRESULT caretPos = sci::GetCurrentPos(focus);
-            LRESULT caretLine0 = sci::GetLineFromPos(focus, caretPos);
-            LRESULT lineStart = sci::GetPosFromLine(focus, caretLine0);
-            std::string fullDoc;
-            if (caretPos >= 0 && lineStart >= 0 && caretPos >= lineStart &&
-                static_cast<uint32_t>(caretLine0 + 1) == task->line &&
-                sci::ReadDocument(focus, fullDoc)) {
-                u.rawBytes = std::move(fullDoc);
-                u.padTrailing = false;
-                task->column = static_cast<uint32_t>((caretPos - lineStart) + 1);
-                replacedWithFull = true;
+    // UV4 may omit the current edit or truncate the buffer at a member operator.
+    // Use one live snapshot for both the query position and the text sent to clangd.
+    auto target = std::find_if(task->unsaved.begin(), task->unsaved.end(), [&](const auto& u) {
+        return _stricmp(u.uri.c_str(), task->uri.c_str()) == 0;
+    });
+    const bool padded = target != task->unsaved.end() && target->padTrailing;
+    if (focusIsSci && (padded || !task->typedPrefix.empty())) {
+        const auto pos = sci::GetCurrentPos(focus);
+        const auto line = sci::GetLineFromPos(focus, pos);
+        const auto start = sci::GetPosFromLine(focus, line);
+        std::string fullDoc;
+        if (start >= 0 && pos >= start && static_cast<uint32_t>(line + 1) == task->line &&
+            sci::ReadDocument(focus, fullDoc) && static_cast<size_t>(pos) <= fullDoc.size()) {
+            if (target == task->unsaved.end()) {
+                task->unsaved.emplace_back();
+                target = std::prev(task->unsaved.end());
+                target->pathW = task->args.filePathW;
+                target->uri = task->uri;
             }
+            target->rawBytes = std::move(fullDoc);
+            target->padTrailing = false;
+            task->column = static_cast<uint32_t>(pos - start + 1);
+            task->columnAtCaret = true;
         }
-        if (!replacedWithFull && !task->typedPrefix.empty()) {
-            if (u.rawBytes.size() >= 2 &&
-                u.rawBytes[u.rawBytes.size() - 2] == ' ' &&
-                u.rawBytes[u.rawBytes.size() - 1] == ' ') {
-                u.rawBytes.resize(u.rawBytes.size() - 2);
-            }
-            u.rawBytes.append(task->typedPrefix);
-            task->injectedPrefix = true;
-        }
-        break;
+    }
+    if (padded && target->padTrailing && !task->typedPrefix.empty()) {
+        if (target->rawBytes.ends_with("  ")) target->rawBytes.resize(target->rawBytes.size() - 2);
+        target->rawBytes.append(task->typedPrefix);
+        task->injectedPrefix = true;
     }
 
     QueueCompletion(task);
@@ -361,6 +360,7 @@ void BridgeEngine::ScheduleDirectScintillaCompletion(DirectCompletionRequest&& r
         task->cancel = tu->completion.get_token();
     }
     task->isDirectPopup = true;
+    task->columnAtCaret = true;
     task->targetHwnd = req.hwnd;
     task->expectedPos = req.caretPos;
     task->document = req.document;
@@ -570,7 +570,7 @@ void BridgeEngine::RunCompletionTask(CompletionTask& task) {
     if (task.cancel.stop_requested()) return;
     uint32_t queryCol = ResolveCompletionQueryCol(
         rawBuf, task.line, task.column, task.caretLine, task.caretCol,
-        task.actionKind, task.isDirectPopup, task.injectedPrefix, task.typedPrefix);
+        task.actionKind, task.columnAtCaret, task.injectedPrefix, task.typedPrefix);
     LspPos pos = MapKeilPosToLsp(rawBuf, wasAcp, task.line, queryCol, client_.UsesUtf8Offsets());
 
     if (task.actionKind == 1 || task.actionKind == 2 || task.actionKind == 3) {

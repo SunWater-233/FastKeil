@@ -42,7 +42,7 @@ uint32_t ResolveCompletionQueryCol(std::string_view rawBuf,
                                    uint32_t caretLine1,
                                    uint32_t caretCol1,
                                    int32_t actionKind,
-                                   bool isDirectPopup,
+                                   bool columnAtCaret,
                                    bool injectedPrefix,
                                    std::string_view typedPrefix);
 
