@@ -398,7 +398,8 @@ public partial class MainWindow : Window
             timer.Stop(); Flush();
             for (int i = 0; i < log.Count; i++) if (log[i].State is "正在检查" or "下载中") log[i] = log[i] with { State = result };
             int errors = log.Count(x => x.Failed);
-            lastRunStatus = result == "已取消" ? 1 : errors > 0 || result is "任务失败" or "读取失败" ? 2 : 0;
+            int taskErrors = log.Count(x => x.Failed && !x.Name.StartsWith("本地 · ", StringComparison.Ordinal));
+            lastRunStatus = result == "已取消" ? 1 : taskErrors > 0 || result is "任务失败" or "读取失败" ? 2 : 0;
             Status.Text = result + (errors > 0 ? $"   ·   {errors} 项异常，请查看任务记录" : "");
             batch = null; SetControls();
             if (initialized && pendingRequests.Count > 0 && !processingRequests)
@@ -709,12 +710,14 @@ public partial class MainWindow : Window
             if (hasCallers)
             {
                 var latestById = state.Packs.ToDictionary(p => p.Entry.Id, StringComparer.OrdinalIgnoreCase);
+                bool allOk = req.InstallPacks.Length > 0;
                 foreach (var packReq in req.InstallPacks)
                 {
                     bool ok = latestById.TryGetValue(packReq.Id, out var found) &&
                         (packReq.Version.Length > 0 && History.ValidVersion(packReq.Version)
                             ? found.Local.Contains(packReq.Version)
                             : found.Local.Length > 0);
+                    if (!ok) allOk = false;
                     string payload = found != null
                         ? KeilSharedMemory.FormatPackResult(found with
                         {
@@ -727,6 +730,7 @@ public partial class MainWindow : Window
                         : $"{packReq.Vendor}::{packReq.Name}";
                     KeilBridge.SendEntryResult(req.CallerHwnds, KeilExtReqType.InstallPack, ok, packReq.Token, payload);
                 }
+                if (finalStatus != 1) finalStatus = allOk ? 0 : 2;
                 KeilBridge.NotifyDone(req.CallerHwnds, finalStatus);
             }
             return;
@@ -769,6 +773,7 @@ public partial class MainWindow : Window
             if (hasCallers)
             {
                 var latestById = state.Packs.ToDictionary(p => p.Entry.Id, StringComparer.OrdinalIgnoreCase);
+                bool allOk = matchedByReq.Count > 0;
                 foreach (var (dev, packs) in matchedByReq)
                 {
                     var installed = packs.Select(p => latestById.GetValueOrDefault(p.Entry.Id))
@@ -780,10 +785,11 @@ public partial class MainWindow : Window
                     }
                     else
                     {
+                        allOk = false;
                         KeilBridge.SendEntryResult(req.CallerHwnds, KeilExtReqType.InstallDfp, false, dev.Token, "");
-                        if (finalStatus == 0) finalStatus = 2;
                     }
                 }
+                if (finalStatus != 1) finalStatus = allOk ? 0 : 2;
                 KeilBridge.NotifyDone(req.CallerHwnds, finalStatus);
             }
             return;
