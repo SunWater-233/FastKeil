@@ -187,3 +187,9 @@ FastKeil/
 │   └── Switch.ps1 / SwitchClangd.ps1 # 单组件切换兼容脚本
 └── docs/                             # 设计文档
 ```
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

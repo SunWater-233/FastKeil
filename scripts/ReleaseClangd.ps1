@@ -15,8 +15,9 @@ $versionRcPath = Join-Path $srcDir 'src\version.rc'
 $switchScript = Join-Path $scriptsDir 'SwitchClangd.ps1'
 $installCmd = Join-Path $scriptsDir 'InstallClangd.cmd'
 $restoreCmd = Join-Path $scriptsDir 'RestoreClangd.cmd'
+$licensePath = Join-Path $repoRoot 'LICENSE'
 
-foreach ($req in @($manifestPath, $versionRcPath, $switchScript, $installCmd, $restoreCmd)) {
+foreach ($req in @($manifestPath, $versionRcPath, $switchScript, $installCmd, $restoreCmd, $licensePath)) {
     if (-not (Test-Path -LiteralPath $req)) {
         throw "Required file not found: $req"
     }
@@ -108,6 +109,7 @@ Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $stageRoot 'keil-ma
 Copy-Item -LiteralPath $switchScript -Destination (Join-Path $stageRoot 'SwitchClangd.ps1') -Force
 Copy-Item -LiteralPath $installCmd -Destination (Join-Path $stageRoot 'InstallClangd.cmd') -Force
 Copy-Item -LiteralPath $restoreCmd -Destination (Join-Path $stageRoot 'RestoreClangd.cmd') -Force
+Copy-Item -LiteralPath $licensePath -Destination (Join-Path $stageRoot 'LICENSE') -Force
 
 $readmeContent = @"
 FastKeil Clangd Bridge v$Version (Win32)

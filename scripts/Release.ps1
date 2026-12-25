@@ -17,8 +17,9 @@ $versionRcPath = Join-Path $nativeSrcDir 'src\version.rc'
 $installScript = Join-Path $scriptsDir 'InstallFastKeil.ps1'
 $installCmd = Join-Path $scriptsDir 'Install.cmd'
 $restoreCmd = Join-Path $scriptsDir 'Restore.cmd'
+$licensePath = Join-Path $repoRoot 'LICENSE'
 
-foreach ($req in @($fastKeilProj, $manifestPath, $versionRcPath, $installScript, $installCmd, $restoreCmd)) {
+foreach ($req in @($fastKeilProj, $manifestPath, $versionRcPath, $installScript, $installCmd, $restoreCmd, $licensePath)) {
     if (-not (Test-Path -LiteralPath $req)) {
         throw "Required file not found: $req"
     }
@@ -145,6 +146,7 @@ Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $stageRoot 'keil-ma
 Copy-Item -LiteralPath $installScript -Destination (Join-Path $stageRoot 'InstallFastKeil.ps1') -Force
 Copy-Item -LiteralPath $installCmd -Destination (Join-Path $stageRoot 'Install.cmd') -Force
 Copy-Item -LiteralPath $restoreCmd -Destination (Join-Path $stageRoot 'Restore.cmd') -Force
+Copy-Item -LiteralPath $licensePath -Destination (Join-Path $stageRoot 'LICENSE') -Force
 
 $readmeContent = @"
 FastKeil v$Version (Pack Installer + Clangd Bridge)
