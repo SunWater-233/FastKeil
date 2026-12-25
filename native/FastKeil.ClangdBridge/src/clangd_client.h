@@ -63,6 +63,7 @@ public:
     // LSP requests (thread-safe, synchronous with timeout)
     bool RequestCompletion(const std::string& uri, uint32_t line0, uint32_t char0,
                            char triggerChar, int timeoutMs, JsonValue& outResult);
+    void CancelInFlightCompletion();
     bool RequestSignatureHelp(const std::string& uri, uint32_t line0, uint32_t char0,
                               char triggerChar, int timeoutMs, JsonValue& outResult);
 
@@ -93,7 +94,7 @@ private:
     void StopProcessLocked();
     bool SendMessageRaw(const JsonValue& msg);
     bool SendRequestSync(const std::string& method, JsonValue params, int timeoutMs,
-                         JsonValue& outResult, int64_t* outId = nullptr);
+                         JsonValue& outResult, std::atomic<int64_t>* trackReqId = nullptr);
     void SendNotification(const std::string& method, JsonValue params);
     void CancelRequest(int64_t reqId);
 

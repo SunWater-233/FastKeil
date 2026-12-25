@@ -444,6 +444,107 @@ static bool IsCppFileW(const std::wstring& pathW) {
     return ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".hpp" || ext == ".hh" || ext == ".hxx";
 }
 
+static std::string ResolveFlagPathUtf8(const std::string& rawAcp, const std::wstring& baseDir) {
+    std::wstring w = AcpToWide(rawAcp);
+    if (w.empty()) return {};
+    bool isAbs = (w.size() >= 2 && w[1] == L':') || (w.size() >= 2 && w[0] == L'\\' && w[1] == L'\\');
+    if (!isAbs && !baseDir.empty()) {
+        w = baseDir + L"\\" + w;
+    }
+    return WideToUtf8(NormalizePathWide(w));
+}
+
+static void AppendAc6Flags(const char* extraFlags,
+                           const std::wstring& baseDir,
+                           std::vector<std::string>& args,
+                           bool& hasTarget,
+                           bool& hasStd) {
+    auto rawTokens = ConfigManager::ParseExtraFlags(extraFlags);
+    for (size_t i = 0; i < rawTokens.size(); ++i) {
+        const std::string& t = rawTokens[i];
+        if (t == "-c" || t == "-save-temps" || t == "-MD" || t == "-MP" || t == "-MMD" ||
+            t == "-g" || t == "-Wno-license-management" ||
+            t.rfind("-gdwarf", 0) == 0 || t.rfind("-O", 0) == 0 ||
+            t.rfind("-Wa,", 0) == 0 || t.rfind("-Wl,", 0) == 0 ||
+            t.rfind("--diag_", 0) == 0 || t.rfind("-fdiagnostics-format", 0) == 0) {
+            continue;
+        }
+        if (t == "-o" || t == "-MF" || t == "-MT" || t == "-MQ") {
+            ++i;
+            continue;
+        }
+        if (t == "--target=arm-arm-none-eabi" || t == "-target=arm-arm-none-eabi") {
+            args.push_back("--target=arm-none-eabi");
+            hasTarget = true;
+            continue;
+        }
+        if (t == "-target" && i + 1 < rawTokens.size()) {
+            std::string triple = rawTokens[++i];
+            if (triple == "arm-arm-none-eabi") triple = "arm-none-eabi";
+            args.push_back("--target=" + triple);
+            hasTarget = true;
+            continue;
+        }
+        if (t.rfind("--target=", 0) == 0) {
+            hasTarget = true;
+            args.push_back(AcpToUtf8(t));
+            continue;
+        }
+        if (t.rfind("-std=", 0) == 0) {
+            hasStd = true;
+            args.push_back(AcpToUtf8(t));
+            continue;
+        }
+        if (t == "-I" && i + 1 < rawTokens.size()) {
+            std::string p = ResolveFlagPathUtf8(rawTokens[++i], baseDir);
+            if (!p.empty()) args.push_back("-I" + p);
+            continue;
+        }
+        if (t.rfind("-I", 0) == 0 && t.size() > 2) {
+            std::string p = ResolveFlagPathUtf8(t.substr(2), baseDir);
+            if (!p.empty()) args.push_back("-I" + p);
+            continue;
+        }
+        if (t == "-isystem" && i + 1 < rawTokens.size()) {
+            std::string p = ResolveFlagPathUtf8(rawTokens[++i], baseDir);
+            if (!p.empty()) {
+                args.push_back("-isystem");
+                args.push_back(p);
+            }
+            continue;
+        }
+        if (t == "-include" && i + 1 < rawTokens.size()) {
+            std::string p = ResolveFlagPathUtf8(rawTokens[++i], baseDir);
+            if (!p.empty()) {
+                args.push_back("-include");
+                args.push_back(p);
+            }
+            continue;
+        }
+        args.push_back(AcpToUtf8(t));
+    }
+    args.push_back("-Wno-pragma-once-outside-header");
+}
+
+static void AppendAc5Flags(const BridgeConfig& cfg,
+                           bool isCpp,
+                           bool hasStd,
+                           std::vector<std::string>& args) {
+    if (isCpp && !hasStd) {
+        args.push_back("-std=gnu++98");
+    }
+    args.push_back("-nostdinc");
+    if (isCpp) args.push_back("-nostdinc++");
+    if (!cfg.compatHeader.empty() && FileExistsW(cfg.compatHeader)) {
+        args.push_back("-include");
+        args.push_back(WideToUtf8(cfg.compatHeader));
+    }
+    if (!cfg.armccIntrPath.empty() && FileExistsW(cfg.armccIntrPath)) {
+        args.push_back("-include");
+        args.push_back(WideToUtf8(cfg.armccIntrPath));
+    }
+}
+
 std::vector<std::string> ConfigManager::BuildClangdArgs(
     const std::wstring& filePathW,
     const std::wstring& prjPathW,
@@ -458,137 +559,36 @@ std::vector<std::string> ConfigManager::BuildClangdArgs(
     args.push_back(isCpp ? "clang++" : "clang");
 
     const std::wstring baseDir = !prjPathW.empty() ? GetParentDirW(prjPathW) : GetParentDirW(filePathW);
-
-    auto resolvePathUtf8 = [&](const std::string& rawAcp) -> std::string {
-        std::wstring w = AcpToWide(rawAcp);
-        if (w.empty()) return {};
-        // Resolve relative path against project directory
-        bool isAbs = (w.size() >= 2 && w[1] == L':') || (w.size() >= 2 && w[0] == L'\\' && w[1] == L'\\');
-        if (!isAbs && !baseDir.empty()) {
-            w = baseDir + L"\\" + w;
-        }
-        return WideToUtf8(NormalizePathWide(w));
-    };
-
     const bool hasExtraFlags = (extraFlags && *extraFlags);
     bool hasTarget = false;
     bool hasStd = false;
 
     if (hasExtraFlags) {
-        // AC6 path: parse and sanitize ArmClang flags for upstream clangd
-        auto rawTokens = ParseExtraFlags(extraFlags);
-        for (size_t i = 0; i < rawTokens.size(); ++i) {
-            const std::string& t = rawTokens[i];
-            if (t == "-c" || t == "-save-temps" || t == "-MD" || t == "-MP" || t == "-MMD" ||
-                t == "-g" || t == "-Wno-license-management" ||
-                t.rfind("-gdwarf", 0) == 0 || t.rfind("-O", 0) == 0 ||
-                t.rfind("-Wa,", 0) == 0 || t.rfind("-Wl,", 0) == 0 ||
-                t.rfind("--diag_", 0) == 0 || t.rfind("-fdiagnostics-format", 0) == 0) {
-                continue;
-            }
-            if (t == "-o" || t == "-MF" || t == "-MT" || t == "-MQ") {
-                ++i; // skip value
-                continue;
-            }
-            if (t == "--target=arm-arm-none-eabi" || t == "-target=arm-arm-none-eabi") {
-                args.push_back("--target=arm-none-eabi");
-                hasTarget = true;
-                continue;
-            }
-            if (t == "-target" && i + 1 < rawTokens.size()) {
-                std::string triple = rawTokens[++i];
-                if (triple == "arm-arm-none-eabi") triple = "arm-none-eabi";
-                args.push_back("--target=" + triple);
-                hasTarget = true;
-                continue;
-            }
-            if (t.rfind("--target=", 0) == 0) {
-                hasTarget = true;
-                args.push_back(AcpToUtf8(t));
-                continue;
-            }
-            if (t.rfind("-std=", 0) == 0) {
-                hasStd = true;
-                args.push_back(AcpToUtf8(t));
-                continue;
-            }
-            if (t == "-I" && i + 1 < rawTokens.size()) {
-                std::string p = resolvePathUtf8(rawTokens[++i]);
-                if (!p.empty()) args.push_back("-I" + p);
-                continue;
-            }
-            if (t.rfind("-I", 0) == 0 && t.size() > 2) {
-                std::string p = resolvePathUtf8(t.substr(2));
-                if (!p.empty()) args.push_back("-I" + p);
-                continue;
-            }
-            if (t == "-isystem" && i + 1 < rawTokens.size()) {
-                std::string p = resolvePathUtf8(rawTokens[++i]);
-                if (!p.empty()) {
-                    args.push_back("-isystem");
-                    args.push_back(p);
-                }
-                continue;
-            }
-            if (t == "-include" && i + 1 < rawTokens.size()) {
-                std::string p = resolvePathUtf8(rawTokens[++i]);
-                if (!p.empty()) {
-                    args.push_back("-include");
-                    args.push_back(p);
-                }
-                continue;
-            }
-            // Pass remaining safe compiler flags (-D, -U, -mcpu, -mfpu, -mfloat-abi, -mthumb, -x, -f..., -W...)
-            args.push_back(AcpToUtf8(t));
-        }
+        AppendAc6Flags(extraFlags, baseDir, args, hasTarget, hasStd);
     }
-
     if (!hasTarget) {
         args.push_back("--target=arm-none-eabi");
     }
-
     if (!hasExtraFlags) {
-        // AC5 mode
-        if (isCpp && !hasStd) {
-            args.push_back("-std=gnu++98");
-        }
-        args.push_back("-nostdinc");
-        if (isCpp) args.push_back("-nostdinc++");
-        if (!cfg_.compatHeader.empty() && FileExistsW(cfg_.compatHeader)) {
-            args.push_back("-include");
-            args.push_back(WideToUtf8(cfg_.compatHeader));
-        }
-        if (!cfg_.armccIntrPath.empty() && FileExistsW(cfg_.armccIntrPath)) {
-            args.push_back("-include");
-            args.push_back(WideToUtf8(cfg_.armccIntrPath));
-        }
-    } else {
-        args.push_back("-Wno-pragma-once-outside-header");
+        AppendAc5Flags(cfg_, isCpp, hasStd, args);
     }
 
-    // Pre-includes (-include)
     for (const auto& inc : ParsePackedHexList(preIncludes, false)) {
-        std::string p = resolvePathUtf8(inc);
+        std::string p = ResolveFlagPathUtf8(inc, baseDir);
         if (!p.empty()) {
             args.push_back("-include");
             args.push_back(p);
         }
     }
-
-    // Defines (-D)
     for (const auto& def : ParsePackedHexList(defines, true)) {
         args.push_back("-D" + AcpToUtf8(def));
     }
-
-    // Include paths (-I)
     for (const auto& dir : ParsePackedHexList(includePaths, false)) {
-        std::string p = resolvePathUtf8(dir);
+        std::string p = ResolveFlagPathUtf8(dir, baseDir);
         if (!p.empty()) {
             args.push_back("-I" + p);
         }
     }
-
-    // User extra flags from clangd-bridge.ini
     for (const auto& uf : cfg_.extraUserFlags) {
         args.push_back(uf);
     }

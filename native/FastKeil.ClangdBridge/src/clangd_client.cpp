@@ -354,10 +354,10 @@ void ClangdClient::CancelRequest(int64_t reqId) {
 }
 
 bool ClangdClient::SendRequestSync(const std::string& method, JsonValue params, int timeoutMs,
-                                   JsonValue& outResult, int64_t* outId) {
+                                   JsonValue& outResult, std::atomic<int64_t>* trackReqId) {
     if (!running_.load()) return false;
     int64_t id = nextId_.fetch_add(1);
-    if (outId) *outId = id;
+    if (trackReqId) trackReqId->store(id);
 
     auto req = std::make_shared<PendingRequest>();
     {
@@ -372,6 +372,10 @@ bool ClangdClient::SendRequestSync(const std::string& method, JsonValue params, 
     if (!params.IsNull()) msg["params"] = std::move(params);
 
     if (!SendMessageRaw(msg)) {
+        if (trackReqId) {
+            int64_t expected = id;
+            trackReqId->compare_exchange_strong(expected, 0);
+        }
         std::lock_guard<std::mutex> plk(pendingMu_);
         pending_.erase(id);
         return false;
@@ -379,6 +383,10 @@ bool ClangdClient::SendRequestSync(const std::string& method, JsonValue params, 
 
     std::unique_lock<std::mutex> rlk(req->mu);
     bool finished = req->cv.wait_for(rlk, std::chrono::milliseconds(timeoutMs), [&] { return req->done; });
+    if (trackReqId) {
+        int64_t expected = id;
+        trackReqId->compare_exchange_strong(expected, 0);
+    }
     if (!finished) {
         rlk.unlock();
         {
@@ -400,19 +408,20 @@ bool ClangdClient::SyncDocument(const std::string& uri, const std::string& langu
                                 int32_t& outVersion, bool& outJustOpened) {
     outJustOpened = false;
     uint64_t h = Fnv1a64(utf8Text);
+    std::string docKey = NormalizeUriKey(uri);
     bool isOpen = false;
     int32_t newVer = 1;
     bool changed = false;
 
     {
         std::lock_guard<std::mutex> lk(docsMu_);
-        auto it = openDocs_.find(uri);
+        auto it = openDocs_.find(docKey);
         if (it == openDocs_.end()) {
             OpenDoc d;
             d.version = 1;
             d.contentHash = h;
             d.languageId = languageId;
-            openDocs_[uri] = d;
+            openDocs_[docKey] = d;
             isOpen = false;
             newVer = 1;
             changed = true;
@@ -475,9 +484,10 @@ bool ClangdClient::SyncDocument(const std::string& uri, const std::string& langu
 
 void ClangdClient::CloseDocument(const std::string& uri) {
     bool wasOpen = false;
+    std::string docKey = NormalizeUriKey(uri);
     {
         std::lock_guard<std::mutex> lk(docsMu_);
-        wasOpen = (openDocs_.erase(uri) > 0);
+        wasOpen = (openDocs_.erase(docKey) > 0);
     }
     if (wasOpen && running_.load()) {
         JsonValue td = JsonValue::Object();
@@ -488,11 +498,16 @@ void ClangdClient::CloseDocument(const std::string& uri) {
     }
 }
 
+void ClangdClient::CancelInFlightCompletion() {
+    int64_t prevId = lastCompletionReqId_.exchange(0);
+    if (prevId > 0 && running_.load()) {
+        CancelRequest(prevId);
+    }
+}
+
 bool ClangdClient::RequestCompletion(const std::string& uri, uint32_t line0, uint32_t char0,
                                      char triggerChar, int timeoutMs, JsonValue& outResult) {
-    // Cancel any older in-flight completion request
-    int64_t prevId = lastCompletionReqId_.exchange(0);
-    if (prevId > 0) CancelRequest(prevId);
+    CancelInFlightCompletion();
 
     JsonValue td = JsonValue::Object();
     td["uri"] = uri;
@@ -513,10 +528,7 @@ bool ClangdClient::RequestCompletion(const std::string& uri, uint32_t line0, uin
     params["position"] = std::move(pos);
     params["context"] = std::move(ctx);
 
-    int64_t curId = 0;
-    bool ok = SendRequestSync("textDocument/completion", std::move(params), timeoutMs, outResult, &curId);
-    lastCompletionReqId_.store(0);
-    return ok;
+    return SendRequestSync("textDocument/completion", std::move(params), timeoutMs, outResult, &lastCompletionReqId_);
 }
 
 bool ClangdClient::RequestSignatureHelp(const std::string& uri, uint32_t line0, uint32_t char0,
@@ -542,14 +554,6 @@ bool ClangdClient::RequestSignatureHelp(const std::string& uri, uint32_t line0, 
     params["context"] = std::move(ctx);
 
     return SendRequestSync("textDocument/signatureHelp", std::move(params), timeoutMs, outResult);
-}
-
-static std::string NormalizeUriKey(const std::string& uri) {
-    std::string k = uri;
-    for (char& c : k) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-    return k;
 }
 
 uint64_t ClangdClient::CurrentDiagSeq(const std::string& uri) {

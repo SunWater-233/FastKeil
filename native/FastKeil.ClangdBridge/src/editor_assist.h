@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -27,49 +28,38 @@ struct DirectCompletionRequest {
 using DirectCompletionHandler = std::function<void(DirectCompletionRequest&&)>;
 using HasActiveTuCheck = std::function<bool()>;
 
-// Pure helper for unit testing and runtime formatting:
+// Pure helper for unit testing and runtime formatting.
+// Supports built-in C/C++ snippets plus optional user overrides loaded from snippets.ini.
 bool ExpandCppSnippet(std::string_view keyword,
                       std::string_view baseIndent,
                       std::string_view unitIndent,
                       std::string_view eol,
-                      ExpandedSnippet& out);
+                      ExpandedSnippet& out,
+                      const std::map<std::string, std::string>* customTemplates = nullptr);
 
-// Must be called on the UI thread (e.g. inside GetCodeCompletion).
-// If the focused window is a Keil Scintilla editor, returns the ASCII identifier
-// immediately preceding the caret (e.g. "HAL" or "HAL_G"); otherwise returns "".
-std::string ReadTypedIdentifierFromFocusScintilla();
+// Parse a snippets.ini file (lines of "trigger=template" with \n, \t, \\ escapes and '|' caret).
+std::map<std::string, std::string> ParseCustomSnippetsIni(std::string_view iniContent);
 
-// Returns true if hwnd is a Scintilla editor control.
-bool IsScintillaHwnd(HWND hwnd);
-
-// Attempts to extract the edited filename/title from the Scintilla control's parent MDI window.
-std::wstring ReadScintillaWindowTitle(HWND hwnd);
-
-class SnippetExpander {
+class EditorAssist {
 public:
-    static SnippetExpander& Instance();
+    static EditorAssist& Instance();
 
     void SetDirectCompletionCallbacks(HasActiveTuCheck hasTuCheck, DirectCompletionHandler handler);
 
     // Install thread-local WH_GETMESSAGE hook on the current (UI) thread.
-    // Tab snippet expansion is guarded so only one DLL instance owns it per process,
-    // while smart auto-retrigger runs on whichever DLL instance owns the active project's TUs.
     void InstallOnCurrentThread();
-
-    // Uninstall hook cleanly (must be called on the same thread, e.g. from InitDll(2)).
     void Uninstall();
-
-    // Non-blocking emergency teardown on DLL unload.
     void DetachOnExit();
 
-    // Thread-safe: called from worker thread to show Scintilla AutoC popup on the UI thread.
+    // Thread-safe: called from completion worker to open Scintilla AutoC popup on the UI thread.
     void PostDirectPopup(HWND hwnd, LRESULT expectedPos, size_t wordLen, std::string list);
 
 private:
-    SnippetExpander() = default;
+    EditorAssist() = default;
     static LRESULT CALLBACK GetMsgProc(int code, WPARAM wParam, LPARAM lParam);
     static VOID CALLBACK RetriggerTimerProc(HWND hwnd, UINT msg, UINT_PTR idEvent, DWORD dwTime);
 
+    void LoadCustomSnippets();
     bool TryHandleTabOnScintilla(HWND hwnd);
     void ArmRetriggerTimer(HWND hwnd, bool fromDelete);
     void CancelRetriggerTimer();
@@ -87,6 +77,7 @@ private:
 
     HasActiveTuCheck hasTuCheck_;
     DirectCompletionHandler directHandler_;
+    std::map<std::string, std::string> customSnippets_;
 
     struct PendingPopup {
         HWND hwnd = nullptr;

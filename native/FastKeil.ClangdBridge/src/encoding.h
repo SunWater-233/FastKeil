@@ -15,23 +15,32 @@ std::string  Utf8ToAcp(std::string_view utf8);
 
 bool IsValidUtf8(std::string_view bytes);
 
-// Convert an editor buffer (UTF-8 or CP_ACP/GBK) to UTF-8 for clangd.
+// Convert an editor buffer (UTF-8 or CP_ACP/GBK) to UTF-8 for clangd (strips UTF-8 BOM if present).
 // Sets wasAcp = true if the input was not valid UTF-8 and was converted from CP_ACP.
 std::string ConvertBufferToUtf8(std::string_view raw, bool& wasAcp);
 
-// Map Keil 1-based (line, byte-col) in rawBuf to LSP 0-based (line, UTF-8 byte-col).
+// Map Keil 1-based (line, byte-col) in rawBuf to LSP 0-based (line, UTF-8 or UTF-16 offset).
 struct LspPos {
     uint32_t line = 0;
     uint32_t character = 0;
 };
-LspPos MapKeilPosToLspUtf8(std::string_view rawBuf, bool wasAcp, uint32_t keilLine1, uint32_t keilCol1);
+LspPos MapKeilPosToLsp(std::string_view rawBuf, bool wasAcp, uint32_t keilLine1, uint32_t keilCol1, bool utf8Offsets = true);
+inline LspPos MapKeilPosToLspUtf8(std::string_view rawBuf, bool wasAcp, uint32_t keilLine1, uint32_t keilCol1) {
+    return MapKeilPosToLsp(rawBuf, wasAcp, keilLine1, keilCol1, true);
+}
 
-// Map LSP 0-based (line, UTF-8 byte-col) back to Keil 1-based (line, byte-col).
+// Map LSP 0-based (line, UTF-8 or UTF-16 offset) back to Keil 1-based (line, byte-col).
 struct KeilPos {
     uint32_t line = 1;
     uint32_t column = 1;
 };
-KeilPos MapLspUtf8ToKeilPos(std::string_view rawBuf, bool wasAcp, uint32_t lspLine0, uint32_t lspCharUtf8);
+KeilPos MapLspPosToKeil(std::string_view rawBuf, bool wasAcp, uint32_t lspLine0, uint32_t lspChar, bool utf8Offsets = true);
+inline KeilPos MapLspUtf8ToKeilPos(std::string_view rawBuf, bool wasAcp, uint32_t lspLine0, uint32_t lspCharUtf8) {
+    return MapLspPosToKeil(rawBuf, wasAcp, lspLine0, lspCharUtf8, true);
+}
+
+// Case-insensitive URI key normalization for Windows drive/path map keys
+std::string NormalizeUriKey(std::string_view uri);
 
 // Unicode-safe full path normalization (replaces PathCanonicalizeA)
 std::wstring NormalizePathWide(std::wstring_view path);

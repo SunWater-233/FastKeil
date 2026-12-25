@@ -1,9 +1,9 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fk {
@@ -17,7 +17,9 @@ struct JsonValue {
     double doubleVal = 0.0;
     std::string strVal;
     std::vector<JsonValue> arrVal;
-    std::map<std::string, JsonValue> objVal;
+    // Flat vector instead of std::map avoids thousands of RB-tree allocations when parsing
+    // large clangd completion responses and allows zero-allocation string_view lookups.
+    std::vector<std::pair<std::string, JsonValue>> objVal;
 
     JsonValue() = default;
     JsonValue(std::nullptr_t) : type(Type::Null) {}
@@ -51,18 +53,27 @@ struct JsonValue {
         return type == Type::String ? strVal : kEmpty;
     }
 
-    const JsonValue* Get(const std::string& key) const {
+    const JsonValue* Get(std::string_view key) const {
         if (type != Type::Object) return nullptr;
-        auto it = objVal.find(key);
-        return it == objVal.end() ? nullptr : &it->second;
+        // Scan backwards so if duplicate keys existed, the last one wins (RFC 8259 convention)
+        for (size_t i = objVal.size(); i > 0; --i) {
+            if (objVal[i - 1].first == key) {
+                return &objVal[i - 1].second;
+            }
+        }
+        return nullptr;
     }
 
-    JsonValue& operator[](const std::string& key) {
+    JsonValue& operator[](std::string_view key) {
         if (type != Type::Object) {
             type = Type::Object;
             objVal.clear();
         }
-        return objVal[key];
+        for (auto& kv : objVal) {
+            if (kv.first == key) return kv.second;
+        }
+        objVal.emplace_back(std::string(key), JsonValue{});
+        return objVal.back().second;
     }
 
     void Push(JsonValue v) {

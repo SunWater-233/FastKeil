@@ -1,6 +1,8 @@
+#include "completion_service.h"
+#include "editor_assist.h"
 #include "encoding.h"
 #include "keil_abi.h"
-#include "snippet_expander.h"
+#include "mini_json.h"
 
 #include <windows.h>
 #include <atomic>
@@ -339,6 +341,101 @@ int main() {
             return 1;
         }
         std::printf("[PASS] actionKind=1 prefix completion (HAL_G -> HAL_GPIO_WritePin?1)!\n");
+    }
+
+    // --- TEST 7: Tab-indented line where caretCol (visual) > line byte length ---
+    {
+        std::string tabCode =
+            "#include \"my_hal.h\"\n"
+            "void test_func(GPIO_TypeDef* gpio) {\n"
+            "\tHAL_G\n"
+            "}\n";
+        std::vector<fk::UvUnsavedFile> unsavedTab = {
+            { mainPathAcp.c_str(), tabCode.data(), static_cast<uint32_t>(tabCode.size()), 0, {} }
+        };
+        ccData = pCreateTU(1, mainPathAcp.c_str(), prjPathAcp.c_str());
+        ccData->callback = MockUvCallback;
+        ccData->line = 3;
+        ccData->column = 2;     // 1-based byte col after '\t'
+        ccData->caretLine = 3;
+        ccData->caretCol = 10;  // 1-based VISUAL col (4-space tab + 5 chars + 1 = 10 > byte len 6!)
+        ccData->listSeparator = ' ';
+        ccData->triggerChar = 0;
+        ccData->defines = defPacked.c_str();
+        ccData->includePaths = incPacked.c_str();
+
+        prevCc = g_ccCount.load();
+        pGetCC(mainPathAcp.c_str(), &unsavedTab);
+        {
+            std::unique_lock<std::mutex> lk(g_cbMu);
+            if (!g_cbCv.wait_for(lk, std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; })) {
+                std::printf("FAIL: Timed out waiting for tab-indented completion\n");
+                return 1;
+            }
+        }
+        if (g_lastCompletion.find("HAL_GPIO_WritePin?1") == std::string::npos ||
+            g_lastCompletion.find("GPIO_TypeDef") != std::string::npos) {
+            std::printf("FAIL: Tab-indented completion did not filter by 'HAL_G': '%s'\n", g_lastCompletion.c_str());
+            return 1;
+        }
+        std::printf("[PASS] Tab-indented prefix completion (visual caretCol > byte len)!\n");
+    }
+
+    // --- TEST 8: UTF-8 BOM, UTF-16 fallback position mapping, custom snippets.ini, mini_json ---
+    {
+        // UTF-8 BOM stripping and line-1 position roundtrip
+        std::string bomBuf = "\xEF\xBB\xBF/* 中文 */ int x = 1;\n";
+        bool wasAcp = true;
+        std::string stripped = fk::ConvertBufferToUtf8(bomBuf, wasAcp);
+        if (wasAcp || stripped.rfind("/* ", 0) != 0) {
+            std::printf("FAIL: UTF-8 BOM stripping failed\n");
+            return 1;
+        }
+        size_t xByteOff = bomBuf.find("int");
+        fk::LspPos lpUtf8 = fk::MapKeilPosToLsp(bomBuf, false, 1, static_cast<uint32_t>(xByteOff + 1), true);
+        fk::KeilPos kpUtf8 = fk::MapLspPosToKeil(bomBuf, false, lpUtf8.line, lpUtf8.character, true);
+        if (kpUtf8.line != 1 || kpUtf8.column != static_cast<uint32_t>(xByteOff + 1)) {
+            std::printf("FAIL: UTF-8 BOM roundtrip mismatch (%u:%u vs %zu)\n", kpUtf8.line, kpUtf8.column, xByteOff + 1);
+            return 1;
+        }
+        fk::LspPos lpUtf16 = fk::MapKeilPosToLsp(bomBuf, false, 1, static_cast<uint32_t>(xByteOff + 1), false);
+        fk::KeilPos kpUtf16 = fk::MapLspPosToKeil(bomBuf, false, lpUtf16.line, lpUtf16.character, false);
+        if (kpUtf16.line != 1 || kpUtf16.column != static_cast<uint32_t>(xByteOff + 1)) {
+            std::printf("FAIL: UTF-16 fallback roundtrip mismatch (%u:%u vs %zu)\n", kpUtf16.line, kpUtf16.column, xByteOff + 1);
+            return 1;
+        }
+
+        // Custom snippets.ini parsing & expansion
+        auto custom = fk::ParseCustomSnippetsIni("task = void |(void *arg) {\\n\\twhile (1) {\\n\\t\\tvTaskDelay(1);\\n\\t}\\n}\n");
+        fk::ExpandedSnippet es;
+        if (!fk::ExpandCppSnippet("task", "  ", "  ", "\n", es, &custom) ||
+            es.caretOffset != 5 || es.text.find("vTaskDelay(1);") == std::string::npos) {
+            std::printf("FAIL: Custom snippets.ini expansion failed\n");
+            return 1;
+        }
+
+        // mini_json vector-object roundtrip & last-key-wins semantics
+        fk::JsonValue parsed;
+        if (!fk::JsonValue::Parse("{\"a\":1,\"b\":\"hi\\n\\u4E2D\",\"a\":2}", parsed) ||
+            !parsed.Get("a") || parsed.Get("a")->AsInt() != 2 ||
+            !parsed.Get("b") || parsed.Get("b")->AsString() != "hi\n\xE4\xB8\xAD") {
+            std::printf("FAIL: mini_json vector-object test failed\n");
+            return 1;
+        }
+
+        // Direct popup filtering (suppress exact single match, keep multi-match)
+        std::vector<std::string> items = { "HAL_GPIO_Init?1", "HAL_GPIO_WritePin?1", "GPIO_TypeDef?0" };
+        std::vector<std::string> filt;
+        if (!fk::FilterDirectPopupItems(items, "HAL_GPIO_", filt) || filt.size() != 2) {
+            std::printf("FAIL: FilterDirectPopupItems multi-match failed\n");
+            return 1;
+        }
+        if (fk::FilterDirectPopupItems(items, "HAL_GPIO_Init", filt)) {
+            std::printf("FAIL: FilterDirectPopupItems should suppress exact single match\n");
+            return 1;
+        }
+
+        std::printf("[PASS] UTF-8 BOM, UTF-16 fallback, custom snippets.ini, mini_json, and direct filter!\n");
     }
 
     // --- Clean teardown ---

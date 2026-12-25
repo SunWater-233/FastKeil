@@ -21,7 +21,10 @@ add_library(FastKeil.ClangdBridge SHARED
     src/mini_json.cpp
     src/config.cpp
     src/clangd_client.cpp
-    src/snippet_expander.cpp
+    src/scintilla_bridge.cpp
+    src/editor_assist.cpp
+    src/completion_service.cpp
+    src/syntax_service.cpp
     src/bridge.cpp
     src/version.rc
     FastKeil.ClangdBridge.def
@@ -52,7 +55,9 @@ add_executable(bridge_test
     src/encoding.cpp
     src/mini_json.cpp
     src/config.cpp
-    src/snippet_expander.cpp
+    src/scintilla_bridge.cpp
+    src/editor_assist.cpp
+    src/completion_service.cpp
 )
 target_include_directories(bridge_test PRIVATE src)
 target_compile_definitions(bridge_test PRIVATE

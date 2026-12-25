@@ -88,9 +88,19 @@ bool IsValidUtf8(std::string_view bytes) {
     return true;
 }
 
+static bool HasUtf8Bom(std::string_view raw) {
+    return raw.size() >= 3 &&
+           static_cast<uint8_t>(raw[0]) == 0xEF &&
+           static_cast<uint8_t>(raw[1]) == 0xBB &&
+           static_cast<uint8_t>(raw[2]) == 0xBF;
+}
+
 std::string ConvertBufferToUtf8(std::string_view raw, bool& wasAcp) {
     if (IsValidUtf8(raw)) {
         wasAcp = false;
+        if (HasUtf8Bom(raw)) {
+            return std::string(raw.substr(3));
+        }
         return std::string(raw);
     }
     wasAcp = true;
@@ -113,34 +123,79 @@ static std::string_view ExtractLine(std::string_view buf, uint32_t line0) {
     return buf.substr(pos, end - pos);
 }
 
-LspPos MapKeilPosToLspUtf8(std::string_view rawBuf, bool wasAcp, uint32_t keilLine1, uint32_t keilCol1) {
+LspPos MapKeilPosToLsp(std::string_view rawBuf, bool wasAcp, uint32_t keilLine1, uint32_t keilCol1, bool utf8Offsets) {
     LspPos out;
     out.line = keilLine1 > 0 ? keilLine1 - 1 : 0;
     uint32_t col0 = keilCol1 > 0 ? keilCol1 - 1 : 0;
-    if (!wasAcp || col0 == 0 || rawBuf.empty()) {
+    const bool bomOnLine0 = (!wasAcp && out.line == 0 && HasUtf8Bom(rawBuf));
+    if (bomOnLine0) {
+        col0 = (col0 >= 3) ? (col0 - 3) : 0;
+    }
+    if (col0 == 0 || rawBuf.empty()) {
+        out.character = 0;
+        return out;
+    }
+    if (!wasAcp && utf8Offsets) {
         out.character = col0;
         return out;
     }
+
     std::string_view lineView = ExtractLine(rawBuf, out.line);
+    if (bomOnLine0 && lineView.size() >= 3) {
+        lineView = lineView.substr(3);
+    }
     size_t byteCount = std::min<size_t>(col0, lineView.size());
-    std::string utf8Prefix = AcpToUtf8(lineView.substr(0, byteCount));
-    out.character = static_cast<uint32_t>(utf8Prefix.size());
+    std::string_view prefixRaw = lineView.substr(0, byteCount);
+    if (utf8Offsets) {
+        std::string utf8Prefix = wasAcp ? AcpToUtf8(prefixRaw) : std::string(prefixRaw);
+        out.character = static_cast<uint32_t>(utf8Prefix.size());
+    } else {
+        std::wstring widePrefix = wasAcp ? AcpToWide(prefixRaw) : Utf8ToWide(prefixRaw);
+        out.character = static_cast<uint32_t>(widePrefix.size());
+    }
     return out;
 }
 
-KeilPos MapLspUtf8ToKeilPos(std::string_view rawBuf, bool wasAcp, uint32_t lspLine0, uint32_t lspCharUtf8) {
+KeilPos MapLspPosToKeil(std::string_view rawBuf, bool wasAcp, uint32_t lspLine0, uint32_t lspChar, bool utf8Offsets) {
     KeilPos out;
     out.line = lspLine0 + 1;
-    if (!wasAcp || lspCharUtf8 == 0 || rawBuf.empty()) {
-        out.column = lspCharUtf8 + 1;
+    const bool bomOnLine0 = (!wasAcp && lspLine0 == 0 && HasUtf8Bom(rawBuf));
+    if (lspChar == 0 || rawBuf.empty()) {
+        out.column = bomOnLine0 ? 4 : 1;
         return out;
     }
+    if (!wasAcp && utf8Offsets) {
+        out.column = lspChar + 1 + (bomOnLine0 ? 3 : 0);
+        return out;
+    }
+
     std::string_view lineView = ExtractLine(rawBuf, lspLine0);
-    std::string lineUtf8 = AcpToUtf8(lineView);
-    size_t clamped = std::min<size_t>(lspCharUtf8, lineUtf8.size());
-    std::string acpPrefix = Utf8ToAcp(std::string_view(lineUtf8).substr(0, clamped));
-    out.column = static_cast<uint32_t>(acpPrefix.size()) + 1;
+    if (bomOnLine0 && lineView.size() >= 3) {
+        lineView = lineView.substr(3);
+    }
+
+    if (utf8Offsets) {
+        std::string lineUtf8 = wasAcp ? AcpToUtf8(lineView) : std::string(lineView);
+        size_t clamped = std::min<size_t>(lspChar, lineUtf8.size());
+        std::string rawPrefix = wasAcp ? Utf8ToAcp(std::string_view(lineUtf8).substr(0, clamped))
+                                       : lineUtf8.substr(0, clamped);
+        out.column = static_cast<uint32_t>(rawPrefix.size()) + 1 + (bomOnLine0 ? 3 : 0);
+    } else {
+        std::wstring lineWide = wasAcp ? AcpToWide(lineView) : Utf8ToWide(lineView);
+        size_t clamped = std::min<size_t>(lspChar, lineWide.size());
+        std::wstring_view widePrefix(lineWide.data(), clamped);
+        std::string rawPrefix = wasAcp ? WideToAcp(widePrefix) : WideToUtf8(widePrefix);
+        out.column = static_cast<uint32_t>(rawPrefix.size()) + 1 + (bomOnLine0 ? 3 : 0);
+    }
     return out;
+}
+
+std::string NormalizeUriKey(std::string_view uri) {
+    std::string k(uri);
+    for (char& c : k) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return k;
 }
 
 std::wstring NormalizePathWide(std::wstring_view path) {

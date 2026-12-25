@@ -169,10 +169,15 @@ private:
         if (pos_ >= s_.size() || s_[pos_] != '"') return false;
         ++pos_;
         out.clear();
+        size_t chunkStart = pos_;
         while (pos_ < s_.size()) {
             char c = s_[pos_++];
-            if (c == '"') return true;
+            if (c == '"') {
+                out.append(s_.data() + chunkStart, (pos_ - 1) - chunkStart);
+                return true;
+            }
             if (c == '\\') {
+                out.append(s_.data() + chunkStart, (pos_ - 1) - chunkStart);
                 if (pos_ >= s_.size()) return false;
                 char esc = s_[pos_++];
                 switch (esc) {
@@ -203,8 +208,7 @@ private:
                     default:
                         return false;
                 }
-            } else {
-                out.push_back(c);
+                chunkStart = pos_;
             }
         }
         return false;
@@ -292,7 +296,7 @@ private:
             ++pos_;
             JsonValue val;
             if (!ParseValue(val, depth)) return false;
-            out.objVal[std::move(key)] = std::move(val);
+            out.objVal.emplace_back(std::move(key), std::move(val));
             SkipWs();
             if (pos_ >= s_.size()) return false;
             if (s_[pos_] == '}') {
