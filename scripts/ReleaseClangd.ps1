@@ -6,14 +6,15 @@
 )
 $ErrorActionPreference = 'Stop'
 
-$repoRoot = $PSScriptRoot
+$scriptsDir = $PSScriptRoot
+$repoRoot = Split-Path -Path $scriptsDir -Parent
 $srcDir = Join-Path $repoRoot 'native\FastKeil.ClangdBridge'
 $buildDir = Join-Path $srcDir 'build'
 $manifestPath = Join-Path $srcDir 'keil-manifest.json'
 $versionRcPath = Join-Path $srcDir 'src\version.rc'
-$switchScript = Join-Path $repoRoot 'SwitchClangd.ps1'
-$installCmd = Join-Path $repoRoot 'InstallClangd.cmd'
-$restoreCmd = Join-Path $repoRoot 'RestoreClangd.cmd'
+$switchScript = Join-Path $scriptsDir 'SwitchClangd.ps1'
+$installCmd = Join-Path $scriptsDir 'InstallClangd.cmd'
+$restoreCmd = Join-Path $scriptsDir 'RestoreClangd.cmd'
 
 foreach ($req in @($manifestPath, $versionRcPath, $switchScript, $installCmd, $restoreCmd)) {
     if (-not (Test-Path -LiteralPath $req)) {

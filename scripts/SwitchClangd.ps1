@@ -49,10 +49,19 @@ $KeilRoot = Resolve-KeilRoot $KeilRoot
 $uv4Exe = Join-Path $KeilRoot 'UV4\UV4.exe'
 $uv4Version = (Get-Item -LiteralPath $uv4Exe).VersionInfo.FileVersion
 
-$srcDir = Join-Path $PSScriptRoot 'native\FastKeil.ClangdBridge'
+$scriptRoot = $PSScriptRoot
+$parentRoot = Split-Path -Path $scriptRoot -Parent
+$localManifestPath = Join-Path $scriptRoot 'keil-manifest.json'
+$localDllPath = Join-Path $scriptRoot 'FastKeil.ClangdBridge.dll'
+$repoRoot = if (Test-Path -LiteralPath (Join-Path $scriptRoot 'native\FastKeil.ClangdBridge\keil-manifest.json')) {
+    $scriptRoot
+} elseif ($parentRoot -and (Test-Path -LiteralPath (Join-Path $parentRoot 'native\FastKeil.ClangdBridge\keil-manifest.json'))) {
+    $parentRoot
+} else {
+    $scriptRoot
+}
+$srcDir = Join-Path $repoRoot 'native\FastKeil.ClangdBridge'
 $repoManifestPath = Join-Path $srcDir 'keil-manifest.json'
-$localManifestPath = Join-Path $PSScriptRoot 'keil-manifest.json'
-$localDllPath = Join-Path $PSScriptRoot 'FastKeil.ClangdBridge.dll'
 
 $isReleaseLayout = (Test-Path -LiteralPath $localManifestPath) -and -not (Test-Path -LiteralPath $repoManifestPath)
 $manifestPath = if ($isReleaseLayout) { $localManifestPath } else { $repoManifestPath }
@@ -169,7 +178,7 @@ if ((Get-Item -LiteralPath $builtDll).VersionInfo.ProductName -ne 'FastKeil') {
 }
 
 if (-not $isReleaseLayout) {
-    $artifactsDir = Join-Path $PSScriptRoot 'artifacts'
+    $artifactsDir = Join-Path $repoRoot 'artifacts'
     New-Item -ItemType Directory -Force -Path $artifactsDir | Out-Null
     Copy-Item -LiteralPath $builtDll -Destination (Join-Path $artifactsDir 'FastKeil.ClangdBridge.dll') -Force
 }

@@ -1,48 +1,189 @@
 # FastKeil
 
-Windows x64 的 µVision Pack Installer 前端。打开 FastKeil.sln，将 src/FastKeil 设为启动项目，使用支持 .NET 10 的 Visual Studio 和 .NET 桌面开发工作负载。F5 运行不会替换 Keil 程序，但同步和安装操作使用真实仓库。
+面向 Windows 下 **Keil MDK / µVision** 的轻量级加速与开发体验增强套件，包含两个可单独或联合部署的无侵入替换组件（均自动备份原版文件，随时可一键还原）：
 
-## 操作
+1. **Pack Installer 替换（`FastKeil.exe`）**：替代 `UV4\PackInstaller.exe`，提供高并发索引同步与下载、网络代理与镜像回退、本地 `.pack` 拖放导入、开发板示例浏览与复制，以及与 µVision 的无缝联动。
+2. **Clangd Bridge（`FastKeil.ClangdBridge.dll`）**：替代 `UV4\UVAC.dll`（AC5）与 `ARM\ARMCLANG\bin\UvClang.dll`（AC6），接入 `clangd` 提供更准确快速的 C/C++ 代码补全与动态语法检查，同时通过安全转发原版索引模块保留跳转定义与 Source Browser，并内置函数自动补 `()`、Tab 代码片段展开等编辑器辅助功能。
 
-- 左侧按厂商、系列、型号逐级展开。选中任意层级可筛选关联包，点击目录旁的“全部”解除定位。重复型号只显示一次，并保留所有关联包。输入型号、厂商、系列、内核或包名可搜索；按前缀或尾部 x 匹配时请核实具体封装。
-- 点击包名前的箭头或双击包行展开版本，方向键左右可收起和展开。只有一个匹配包时自动展开。点击列标题可排序。选择版本行查看说明，用行尾按钮直接下载、安装、更新或卸载该版本。已有缓存会先校验包名和版本再复用。
-- “版本说明”显示发布日期和变更内容。“软件包详情”显示描述、厂商、索引和本地版本。“依赖与来源”显示可用的下载地址、安装目录、仓库、许可和依赖。拖动横向分隔条可调整详情区域高度。历史版本未安装时，许可和依赖仅供参考。
-- 右上角可选 2、4、6、8、12 路并发。Ctrl 或 Shift 多选后，底部提供“批量下载”“批量安装”和“批量更新”。批量按钮按包去重后操作索引版本，行尾按钮始终只操作所在行的版本。
-- FastKeil 在安装前显示实际归档内的许可。选择“跳过此包”会保留下载文件。默认只装主包，如需一并安装声明的依赖，请在确认窗口中明确勾选依赖选项。cpackget 在后台运行，失败信息可在任务记录中查看。
-- “同步索引”从 Keil 下载 index.pidx，并发同步新增、缺失、描述异常、来源变更或版本不同的 PDSC。同步不自动升级已装包。在“可更新”筛选中选择所需包再安装。
-- 展开任务记录查看结果，悬停可读完整信息。失败的同步、下载、安装或卸载项支持在行尾单独点击“重试”，也可点击右上角“重试失败项”批量重试。取消会中断下载并跳过后续安装，正在写入仓库的 cpackget 会继续直至退出。请勿同时运行其他 Pack 写入工具。
-- 支持直接将本地 `.pack` 文件拖放到窗口中，或点击顶部“导入本地包”批量安装。导入前会校验压缩包路径安全、根目录 PDSC 以及包内许可与依赖，支持不在在线索引中的本地自定义包。
-- 点击顶部“设置”可配置网络代理（跟随系统代理、直连、自定义 HTTP/HTTPS/SOCKS5 代理）、自定义 `index.pidx` 主索引地址、URL 前缀镜像映射规则、单次下载超时，以及镜像失败时自动回退官方源站。设置保存在 `%LOCALAPPDATA%\FastKeil\settings.json`。
-- “更新”安装新的索引版本并保留旧版本，不会切换现有工程指定的版本。“卸载”保留其他版本和下载缓存。卸载前请确认工程不再需要该版本。
-- 支持直接接管 µVision 带参数启动（缺失包自动安装 `--install-packs` / `--install-dfps`、工程芯片定位 `--select-device` / `--query-dfps`、本地 `.pack` 传入及单实例复用，安装完成后自动通知 µVision 刷新）。如需临时使用原版，可点击“打开原版”或按住 Shift 启动。
+---
 
-## 开发板和示例工程
+## 环境要求与 Keil 版本兼容
 
-1. 选左侧“开发板”，展开厂商并选择目标板。右侧“示例工程”列出匹配的示例，也可切到“软件包”查看支持包。搜索框支持开发板名、芯片、示例和包名。
-2. 选择“已安装”可直接浏览本机已有的示例。若显示“需安装”，先点“安装所属软件包”。厂商未指定开发板的示例列在“通用示例”，可在不限定开发板时查找。
-3. 选中示例，点“复制到…”或“复制并用 Keil 打开…”，然后选择父目录。程序复制 PDSC 指定的整个示例文件夹，同名时自动加序号。副本可编辑，不会覆盖旧副本或修改 Pack。可用“打开目录”定位副本。
+| Keil MDK 版本 | Pack Installer (`FastKeil.exe`) | Clangd Bridge (`UVAC.dll` / `UvClang.dll`) |
+| --- | --- | --- |
+| **MDK 5.43.1.0** | ✅ 支持 | ✅ 支持（已验证 ABI：`v543`） |
+| **MDK 5.33.0.0** | ⚠️ 自动跳过（缺少 `cpackget.exe`） | ✅ 支持（已验证 ABI：`v533`） |
+| **其他 MDK 5.38+ / 5.4x** | ✅ 支持（需含 `cpackget.exe` 与正版 `PackInstaller.exe`） | ⚠️ 自动跳过（未登记 ABI，避免崩溃） |
+| **更早版本（非 5.33）** | ⚠️ 自动跳过 | ⚠️ 自动跳过 |
 
-支持直接打开 .uvprojx、.uvproj 和 .uvmpw。仅有 CMSIS Solution 或其他格式的示例支持复制，不自动转换。软件包目录之外的外部依赖、编译器和目标硬件配置需按示例要求准备。
+运行时依赖（按实际启用组件准备）：
+- **Pack Installer**：目标机需安装 [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)。
+- **Clangd Bridge**：DLL 采用静态 CRT（`/MT`）编译，无需额外 VC++ 运行库，但本机需准备 **`clangd.exe`**（发布包不包含 `clangd`）：
+  1. **推荐**：从 [clangd Releases](https://github.com/clangd/clangd/releases) 下载 Windows 压缩包，解压到 `%LOCALAPPDATA%\FastKeil\clangd\`（保留 `bin\clangd.exe` 与 `lib\` 目录，无需配置环境变量）。
+  2. 或安装官方 LLVM、MSYS2、Visual Studio LLVM 组件，或将 `clangd.exe` 加入系统 `PATH`。
+  3. 或在 `%LOCALAPPDATA%\FastKeil\clangd-bridge.ini` 中手动设置 `clangd_path=...`。
 
-## 目录与实现
+---
 
-- src/FastKeil/App.xaml 管理通用外观，MainWindow.xaml 管理布局，MainWindow.xaml.cs 负责 UI 事件、搜索防抖、本地包拖放与任务重试。SettingsWindow.xaml 管理代理与镜像设置。FastKeil.Core/DeviceNode.cs 构建芯片树，FastKeil/PackRows.cs 管理包行、版本行和异步加载。
-- src/FastKeil.Core/Catalog.cs 解析和搜索本地数据，History.cs 按需读取版本详情，Settings.cs 管理代理与镜像规则持久化，Transfers.cs 提供 IPackService 及下载、安装、本地包导入、重试和卸载实现。独立启动时默认查找 %LOCALAPPDATA%\Keil_v5\UV4，Pack 路径读取自 TOOLS.INI 的 RTEPATH。
-- FastKeil.Core/BoardCatalog.cs 从在线索引缓存和已安装包的实际 PDSC 关联开发板和示例。FastKeil.Core/ExampleCopy.cs 负责复制与 µVision 启动参数，FastKeil/Examples.cs 处理对应界面。
-- %LOCALAPPDATA%\FastKeil\catalog-v3.json 按 PDSC 路径、大小、修改时间缓存解析结果。关闭程序后可删除此文件以重建。
-- %LOCALAPPDATA%\FastKeil\Downloads 缓存下载及导入的 .pack。默认仅使用 HTTPS，原 HTTP 地址会尝试升级到 HTTPS（用户主动配置的自定义索引或镜像规则除外）。下载完成后检查归档路径和 PDSC 身份、版本，不提供签名验证。
-- 芯片库来自 .Web 下有效的 PDSC。安装状态按标准 Vendor/Name/Version 目录识别。历史版本可用性取决于厂商公开文件和本地缓存。启用前需有可用的本地 Pack 仓库。
+## 快速安装与恢复
 
-## 构建和测试
+### 1. 使用 Release 发布包安装（推荐）
+
+1. 解压 `FastKeil-vX.Y.Z-win.zip`。
+2. **完全关闭所有 Keil µVision（`UV4.exe`）与 Pack Installer 窗口**。
+3. 双击 **`Install.cmd`**（若 Keil 安装在 `C:\Program Files` 等受保护目录，请右键「以管理员身份运行」）：
+   - 自动扫描本机所有 Keil MDK 安装并展示各组件兼容状态；
+   - 若检测到多个 Keil 版本，可选择指定编号、输入 `A` 全部安装，或输入 **`M`** 手动填写（或直接拖入）自定义 Keil 路径；
+   - 自动按当前 Keil 版本只部署兼容组件，不兼容的组件会安全跳过并说明原因；
+   - 首次替换会自动备份原版为 `PackInstaller.Original.exe` / `UVAC.Original.dll` / `UvClang.Original.dll`。
+4. 打开 Keil µVision，确认菜单 **`Edit -> Configuration -> Text Completion`** 已勾选代码补全与动态语法检查。
+
+### 2. 命令行用法（PowerShell）
+
+在仓库根目录（使用 `scripts\`）或解压后的 Release 目录（直接使用当前目录）均可执行：
 
 ```powershell
-dotnet build FastKeil.sln -c Release
-dotnet run --project tests/FastKeil.Tests -c Release
-dotnet run --project tests/FastKeil.Tests -c Release -- --local --cli
+# 只读查看本机所有 Keil 安装、版本兼容情况与运行时环境检测（不修改任何文件）
+.\scripts\InstallFastKeil.ps1 -Mode Status
+
+# 交互式安装全部兼容组件（支持按 [M] 手动填写 Keil 路径）
+.\scripts\InstallFastKeil.ps1
+
+# 仅安装指定组件
+.\scripts\InstallFastKeil.ps1 -Component PackInstaller
+.\scripts\InstallFastKeil.ps1 -Component Clangd
+
+# 指定自定义 Keil 目录（支持传入根目录、UV4 目录或 UV4.exe 路径）
+.\scripts\InstallFastKeil.ps1 -KeilRoot "D:\Keil_v5"
+
+# 对本机检测到的全部 Keil 安装批量生效
+.\scripts\InstallFastKeil.ps1 -All
 ```
 
-默认测试使用模拟 HTTP 和临时仓库。--local 还会读取本机默认 Arm/Packs 目录进行型号测试。--cli 通过本机 cpackget 在临时仓库验证多版本安装、更新和卸载。额外传入 --online 会下载一个真实 Cortex_DFP 到临时目录并在测试后清理。
+### 3. 恢复原版 Keil
 
-## 部署及恢复
+> 升级或修复 Keil MDK 前，请务必先恢复原版文件。
 
-关闭 FastKeil 和原版 Pack Installer，在 PowerShell 7 中运行 `./Switch.ps1` 发布并部署。目标机需安装 .NET 10 Desktop Runtime x64。脚本仅接受已验证的本机 Keil 版本，保留 PackInstaller.Original.exe。升级或修复 MDK 前先运行 `./Switch.ps1 Restore` 或双击 Restore.cmd。后者用于默认安装路径。
+关闭 `UV4.exe` 与 Pack Installer 后，双击 **`Restore.cmd`**（仓库内为 `scripts\Restore.cmd`），或运行：
+
+```powershell
+.\scripts\InstallFastKeil.ps1 -Mode Restore
+```
+
+恢复脚本会自动将 `.Original.*` 还原并重新校验 SHA-256。
+
+---
+
+## 组件一：Pack Installer 替换（`FastKeil.exe`）
+
+### 主要功能
+
+- **芯片库与多维检索**：左侧按厂商、系列、型号逐级展开；重复型号自动合并并保留所有关联包；支持按型号、厂商、系列、内核或包名搜索，按前缀或尾部 `x` 匹配时请核实具体封装。
+- **版本管理与并发操作**：
+  - 点击箭头或双击包行展开历史版本（左右方向键可展开/收起，仅有一个匹配包时自动展开）。
+  - 右上角支持 2 / 4 / 6 / 8 / 12 路并发；`Ctrl`/`Shift` 多选后支持「批量下载」「批量安装」「批量更新」。
+  - 「同步索引」并发拉取 `index.pidx` 与变更/缺失的 PDSC，不自动升级已安装包。
+  - 安装前展示归档内实际许可协议；默认仅装主包，如需一并安装声明的依赖可在确认窗口勾选。
+  - 任务记录支持单条失败项重试及右上角「重试失败项」批量重试。
+- **本地包导入**：支持直接将 `.pack` 文件拖放到窗口或点击顶部「导入本地包」，自动校验路径安全、根目录 PDSC 与许可，支持不在在线索引中的自定义包。
+- **网络代理与镜像源**：点击顶部「设置」可配置跟随系统代理、直连或自定义 HTTP/HTTPS/SOCKS5 代理、自定义 `index.pidx` 索引地址、URL 前缀镜像映射规则、单次下载超时以及镜像失败自动回退官方源。
+- **开发板与示例工程**：切换左侧「开发板」浏览开发板及通用示例，支持「复制到…」或「复制并用 Keil 打开…」（支持 `.uvprojx` / `.uvproj` / `.uvmpw`，副本独立可编辑且不污染原 Pack）。
+- **µVision 深度集成**：完整接管 µVision 启动参数与共享内存 FIFO 协议（`--install-packs`、`--install-dfps`、`--select-device`、`--query-dfps`、`--caller-hwnd`、本地 `.pack` 及单实例复用），安装完成后自动通知 µVision 刷新。如需临时启动原版，可点击「打开原版」或按住 `Shift` 启动。
+
+### 数据与缓存路径
+
+- 设置文件：`%LOCALAPPDATA%\FastKeil\settings.json`
+- 解析缓存：`%LOCALAPPDATA%\FastKeil\catalog-v3.json`（关闭程序后可删除以强制重建）
+- 下载缓存：`%LOCALAPPDATA%\FastKeil\Downloads\`
+- 备份记录：`%LOCALAPPDATA%\FastKeil\backups.json`
+
+> 默认下载优先使用 HTTPS（原 HTTP 链接会尝试升级，用户主动配置的自定义索引或镜像规则除外）；下载完成后会校验归档路径安全及 PDSC 身份与版本。
+
+---
+
+## 组件二：Clangd Bridge（`FastKeil.ClangdBridge.dll`）
+
+### 主要功能
+
+- **AC5 / AC6 双编译器支持**：同一份 Win32 DLL 同时适配 `UV4\UVAC.dll`（AC5）和 `ARM\ARMCLANG\bin\UvClang.dll`（AC6），自动解析 Keil 传入的宏定义、头文件路径、预包含文件与编译参数，在 `%LOCALAPPDATA%\FastKeil\cdb\` 下按工程自动维护 `compile_commands.json`。
+- **ARMCC 兼容处理**：自动生成 `%LOCALAPPDATA%\FastKeil\fastkeil_armcc_compat.h` 屏蔽/映射常见 ARMCC 关键字扩展（如 `__packed`、`__weak`、`__irq`、`__at` 等），并兼容 Keil 目录下的 `armcc_intr.h` 与 `UVCC.ini` 诊断忽略规则。
+- **原版索引转发**：启动时校验并加载同目录已验证的 `UVAC.Original.dll` / `UvClang.Original.dll`，保留 Keil 原生的 Go To Definition 与 Source Browser 索引能力。
+- **编辑器增强**：
+  - 函数补全自动追加 `()` 并将光标移入括号内；
+  - 退格或连续编辑时自动重触发补全列表；
+  - 支持 C/C++ 控制流 Tab 代码片段展开（`if` / `for` / `while` / `switch` 等），并可在 `%LOCALAPPDATA%\FastKeil\snippets.ini` 中按 `trigger=template`（支持 `\n`、`\t`、`\\` 及 `|` 光标占位符）自定义模板。
+
+### 配置文件与日志
+
+- **日志路径**：`%LOCALAPPDATA%\FastKeil\clangd-bridge.log`（确认启动生效、查看当前 ABI 与 `clangd` 路径）
+- **可选配置**：`%LOCALAPPDATA%\FastKeil\clangd-bridge.ini`（均为可选项，缺省使用默认值）
+
+```ini
+clangd_path=
+log_level=1
+snippets_enabled=1
+auto_retrigger_completion=1
+auto_function_parens=1
+extra_flags=
+```
+
+- 环境变量覆盖：`FASTKEIL_CLANGD_PATH`（指定 `clangd.exe`）、`FASTKEIL_KEIL_ABI`（覆盖 ABI 配置，默认 `auto`）。
+
+---
+
+## 从源码构建、测试与打包
+
+### 构建环境要求
+
+- **Pack Installer（C# / WPF）**：.NET 10 SDK（支持 .NET 10 的 Visual Studio 与「.NET 桌面开发」工作负载）
+- **Clangd Bridge（Native C++20 Win32）**：Visual Studio（含「使用 C++ 的桌面开发」与 **x86 32 位 MSVC 工具链**）、CMake（≥ 3.20）、Ninja
+
+### 构建与测试
+
+```powershell
+# 1. 构建并测试 Pack Installer (.NET)
+dotnet build FastKeil.sln -c Release
+dotnet run --project tests/FastKeil.Tests -c Release
+
+# 可选扩展测试：
+#   --local  使用本机默认 Arm/Packs 目录验证芯片解析
+#   --cli    通过本机 cpackget 在临时仓库验证安装/更新/卸载
+#   --online 下载真实 Cortex_DFP 到临时目录验证后清理
+dotnet run --project tests/FastKeil.Tests -c Release -- --local --cli
+
+# 2. 构建并测试 Clangd Bridge (Win32 x86) & 一键打包统一 Release
+.\scripts\Release.ps1
+```
+
+- 在 Visual Studio 中打开 `FastKeil.sln`，将 `src/FastKeil` 设为启动项目后按 `F5` 可直接调试 Pack Installer（不会替换 Keil 原程序，但同步和安装会操作真实 Pack 仓库）。
+- 发布脚本说明：
+  - `.\scripts\Release.ps1 [-Version 0.1.0] [-SkipBuild] [-SkipTests]`：编译、运行 .NET 与 Native 全部测试，并在 `artifacts\release\` 生成统一发布包 `FastKeil-v<version>-win.zip` 与 `.sha256.txt`（不含 `clangd.exe`）。
+  - `.\scripts\ReleaseClangd.ps1`：仅打包 Clangd Bridge 独立发布包。
+
+---
+
+## 目录结构
+
+```text
+FastKeil/
+├── FastKeil.sln                      # .NET 解决方案
+├── src/
+│   ├── FastKeil/                     # WPF 桌面端界面、托盘/IPC 桥接与本地包交互
+│   └── FastKeil.Core/                # 索引与 PDSC 解析、开发板示例、下载/代理/镜像、Keil 共享内存协议
+├── native/
+│   └── FastKeil.ClangdBridge/        # Win32 x86 Clangd Bridge DLL
+│       ├── keil-manifest.json        # 已验证 Keil 二进制 SHA-256 与 ABI 清单
+│       ├── src/core/                 # clangd LSP 客户端、补全与语法检查引擎、配置与 CDB 生成
+│       ├── src/ui/                   # Scintilla 辅助、Tab 代码片段、函数括号补全与重触发
+│       ├── src/abi/                  # Keil 版本检测、ABI 适配层与原版索引模块转发
+│       └── tests/                    # Native 单元测试、回归测试与索引转发测试 (CTest)
+├── tests/
+│   └── FastKeil.Tests/               # .NET 单元测试与集成测试
+├── scripts/                          # 统一安装、恢复、单组件切换与发布打包脚本
+│   ├── InstallFastKeil.ps1           # 统一安装 / 恢复 / 状态体检主脚本
+│   ├── Install.cmd / Restore.cmd     # 一键双击安装与恢复入口
+│   ├── Release.ps1                   # 统一发布打包脚本 (Pack Installer + Clangd Bridge)
+│   ├── ReleaseClangd.ps1             # Clangd Bridge 单独发布打包脚本
+│   └── Switch.ps1 / SwitchClangd.ps1 # 单组件切换兼容脚本
+└── docs/                             # 设计文档
+```
