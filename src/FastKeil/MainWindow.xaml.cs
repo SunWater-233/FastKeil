@@ -7,12 +7,14 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Threading;
 using FastKeil.Core;
+using Microsoft.Win32;
 
 namespace FastKeil;
 
 public partial class MainWindow : Window
 {
     readonly IPackService service;
+    readonly SettingsStore settings;
     readonly string original, folder;
     Snapshot state = new([], [], 0, []);
     CancellationTokenSource? batch, query;
@@ -39,12 +41,14 @@ public partial class MainWindow : Window
         public void Report(Job value) => Items.Enqueue(value);
     }
 
-    public MainWindow(IPackService service, string original, string folder, string packRoot, string uvExe)
+    public MainWindow(IPackService service, string original, string folder, string packRoot, string uvExe, SettingsStore settings)
     {
         this.packRoot = packRoot;
         this.uvExe = uvExe;
+        this.settings = settings;
         this.service = service; this.original = original; this.folder = folder;
         InitializeComponent();
+        UpdateSettingsIndicator();
         Jobs.ItemsSource = log;
         timer.Tick += (_, _) => Flush();
         Search.TextChanged += (_, _) => Find();
@@ -299,10 +303,18 @@ public partial class MainWindow : Window
     void SetControls()
     {
         bool idle = Ready = batch == null;
-        Workers.IsEnabled = Original.IsEnabled = Sync.IsEnabled = idle;
+        Workers.IsEnabled = Original.IsEnabled = Sync.IsEnabled = ImportPack.IsEnabled = SettingsBtn.IsEnabled = idle;
         Stop.IsEnabled = !idle;
         Busy.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
+        UpdateRetryControls();
         Actions();
+    }
+    void UpdateRetryControls()
+    {
+        int retryable = log.Count(x => x.CanRetry);
+        RetryAll.Visibility = retryable > 0 ? Visibility.Visible : Visibility.Collapsed;
+        RetryAll.IsEnabled = Ready && retryable > 0;
+        if (retryable > 0) RetryAll.Content = $"重试失败项 ({retryable})";
     }
     void Flush()
     {
@@ -313,6 +325,7 @@ public partial class MainWindow : Window
             else { positions.Add(entry.Name, log.Count); log.Add(entry); }
         }
         QueueTitle.Text = $"任务记录   {log.Count}    ·    异常 {log.Count(x => x.Failed)}";
+        UpdateRetryControls();
     }
 
     async Task Run(string title, Func<int, CancellationToken, Task>? work)
@@ -343,12 +356,20 @@ public partial class MainWindow : Window
                 catch (Exception ex)
                 {
                     result = "任务失败";
-                    inbox.Report(new(title, "失败", ex is OperationCanceledException ? "下载超时" : ex.Message, true));
+                    if (!inbox.Items.Any(x => x.Failed) && !log.Any(x => x.Failed))
+                        inbox.Report(new(title, "失败", ex is OperationCanceledException ? "下载超时" : ex.Message, true));
                 }
             }
             Status.Text = "正在刷新本地数据";
             state = await Task.Run(() => service.Read(work == null ? active.Token : CancellationToken.None));
-            foreach (var msg in state.Errors) inbox.Report(new("本地 · " + msg.Split(' ')[0], "描述异常", msg, true));
+            var byId = state.Packs.ToDictionary(p => p.Entry.Id, StringComparer.OrdinalIgnoreCase);
+            foreach (var msg in state.Errors)
+            {
+                string id = msg.Split(' ')[0];
+                RetryTarget? retry = byId.TryGetValue(id, out var broken) && broken.Version.Length > 0
+                    ? new RetryTarget(RetryKind.RefreshPdsc, Entry: broken.Entry) : null;
+                inbox.Report(new("本地 · " + id, "描述异常", msg, true, retry));
+            }
             Totals.Text = $"{state.Devices.Length:N0} 条芯片记录     {state.Packs.Length:N0} 个包     {state.Packs.Count(x => x.Local.Length > 0)} 已安装     {state.Packs.Count(x => x.Upgradable)} 可更新";
             Find(true);
         }
@@ -429,5 +450,105 @@ public partial class MainWindow : Window
     {
         try { Process.Start(original); Close(); }
         catch (Exception ex) { MessageBox.Show(this, ex.Message); }
+    }
+    void OpenSettings(object sender, RoutedEventArgs e)
+    {
+        if (!Ready) return;
+        var dialog = new SettingsWindow(settings) { Owner = this };
+        if (dialog.ShowDialog() == true)
+        {
+            UpdateSettingsIndicator();
+            Status.Text = "网络与镜像设置已保存";
+        }
+    }
+    void UpdateSettingsIndicator()
+    {
+        var s = settings.Current;
+        var tags = new List<string>();
+        if (s.ProxyMode == ProxyMode.Direct) tags.Add("直连");
+        else if (s.ProxyMode == ProxyMode.Custom) tags.Add("代理");
+        bool hasMirror = s.Mirrors.Length > 0 || !string.Equals(s.IndexUrl, NetworkSettings.DefaultIndexUrl, StringComparison.OrdinalIgnoreCase);
+        if (hasMirror) tags.Add("镜像");
+        SettingsBtn.Content = tags.Count == 0 ? "设置" : "设置 · " + string.Join("/", tags);
+        string proxyDesc = s.ProxyMode switch
+        {
+            ProxyMode.Direct => "直连（不使用代理）",
+            ProxyMode.Custom => "自定义代理 " + s.ProxyAddress,
+            _ => "跟随系统代理"
+        };
+        SettingsBtn.ToolTip = $"网络代理：{proxyDesc}\n主索引：{s.IndexUrl}\n镜像规则：{s.Mirrors.Length} 条";
+    }
+    async void ImportLocalPacks(object sender, RoutedEventArgs e)
+    {
+        if (!Ready) return;
+        var dialog = new OpenFileDialog
+        {
+            Title = "选择要安装的本地 CMSIS Pack (.pack)",
+            Filter = "CMSIS Pack (*.pack)|*.pack|所有文件 (*.*)|*.*",
+            Multiselect = true
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        await InstallLocalFiles(dialog.FileNames);
+    }
+    static string[] ExtractPackFiles(IDataObject data)
+    {
+        if (!data.GetDataPresent(DataFormats.FileDrop)) return [];
+        if (data.GetData(DataFormats.FileDrop) is not string[] raw) return [];
+        return raw.Where(f => File.Exists(f) && f.EndsWith(".pack", StringComparison.OrdinalIgnoreCase)).ToArray();
+    }
+    void WindowDragOver(object sender, DragEventArgs e)
+    {
+        var files = Ready ? ExtractPackFiles(e.Data) : [];
+        if (files.Length > 0)
+        {
+            e.Effects = DragDropEffects.Copy;
+            DropHint.Text = files.Length == 1
+                ? $"松开鼠标以导入并安装 {Path.GetFileName(files[0])}"
+                : $"松开鼠标以导入并安装 {files.Length} 个本地 .pack 软件包";
+            DropOverlay.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            e.Effects = DragDropEffects.None;
+            DropOverlay.Visibility = Visibility.Collapsed;
+        }
+        e.Handled = true;
+    }
+    void WindowDragLeave(object sender, DragEventArgs e)
+    {
+        var pos = e.GetPosition(this);
+        if (pos.X <= 0 || pos.Y <= 0 || pos.X >= ActualWidth || pos.Y >= ActualHeight)
+            DropOverlay.Visibility = Visibility.Collapsed;
+    }
+    async void WindowDrop(object sender, DragEventArgs e)
+    {
+        DropOverlay.Visibility = Visibility.Collapsed;
+        if (!Ready) return;
+        var files = ExtractPackFiles(e.Data);
+        if (files.Length == 0) return;
+        e.Handled = true;
+        await InstallLocalFiles(files);
+    }
+    async Task InstallLocalFiles(string[] files)
+    {
+        var clean = files.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (clean.Length == 0) return;
+        string preview = string.Join("\n", clean.Take(8).Select(Path.GetFileName)) +
+            (clean.Length > 8 ? $"\n…共 {clean.Length} 个文件" : "");
+        if (MessageBox.Show(this, $"导入并安装以下 {clean.Length} 个本地软件包？\n\n{preview}\n\n安装前将校验包内描述文件，并在必要时确认许可与依赖。",
+            "导入本地 .pack", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+        await Run($"正在安装 {clean.Length} 个本地软件包", (_, ct) => service.InstallLocal(clean, inbox, ct));
+    }
+    async void RetryFailed(object sender, RoutedEventArgs e)
+    {
+        if (!Ready) return;
+        var targets = log.Where(x => x.CanRetry).Select(x => x.Retry!).ToArray();
+        if (targets.Length == 0) return;
+        await Run($"正在重试 {targets.Length} 个失败任务", (workers, ct) => service.Retry(targets, state, workers, inbox, ct));
+    }
+    async void RetryOne(object sender, RoutedEventArgs e)
+    {
+        if (!Ready || sender is not Button { DataContext: Job { CanRetry: true, Retry: { } target } job }) return;
+        await Run("正在重试 " + job.Name, (workers, ct) => service.Retry([target], state, workers, inbox, ct));
     }
 }

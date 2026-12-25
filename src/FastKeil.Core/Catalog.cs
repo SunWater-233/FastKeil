@@ -22,6 +22,7 @@ public record Descriptor(string Version, string Summary, string BaseUrl, string 
     public BoardSpec[] Boards { get; init; } = [];
     public ExampleSpec[] Examples { get; init; } = [];
 }
+
 public record Package(Entry Entry, Descriptor? Data, string[] Local)
 {
     public string Name => Entry.Name;
@@ -108,29 +109,45 @@ public static class Parse
         if (entries.Count == 0) throw new InvalidDataException("空索引");
         return entries.Values.ToArray();
     }
+
     public static Descriptor Pdsc(Stream input, Entry e)
+    {
+        var (parsed, descriptor) = ReadPdsc(input);
+        if (!string.Equals(parsed.Id, e.Id, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("描述文件与包名不符 " + e.Id);
+        return descriptor;
+    }
+
+    public static (Entry Entry, Descriptor Data) LocalPdsc(Stream input) => ReadPdsc(input);
+
+    static (Entry Entry, Descriptor Data) ReadPdsc(Stream input)
     {
         var root = Root(input, "package");
         string Text(string tag) => root.Element(tag)?.Value.Trim() ?? "";
-        if (!string.Equals(Text("vendor") + "." + Text("name"), e.Id, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("描述文件与包名不符 " + e.Id);
+        string vendor = Text("vendor"), name = Text("name");
+        if (new[] { vendor, name }.Any(s => !Regex.IsMatch(s, @"\A[\w][\w.+-]*\z")))
+            throw new InvalidDataException("描述文件缺少有效的厂商或包名");
         var rel = root.Element("releases")?.Elements("release").FirstOrDefault();
-        if (rel == null || Value(rel, "version") == "") throw new InvalidDataException("缺少版本");
+        string version = rel == null ? "" : Value(rel, "version").Trim();
+        if (!History.ValidVersion(version)) throw new InvalidDataException("缺少有效版本");
+        string url = Text("url");
+        var entry = new Entry(vendor, name, version, url, false);
         var devices = new List<Chip>();
         foreach (var el in root.Element("devices")?.Descendants().Where(x => x.Name == "device" || x.Name == "variant") ?? [])
         {
-            string name = Value(el, el.Name == "device" ? "Dname" : "Dvariant");
-            if (name.Length == 0) continue;
+            string devName = Value(el, el.Name == "device" ? "Dname" : "Dvariant");
+            if (devName.Length == 0) continue;
             string Inherit(string key) => el.AncestorsAndSelf().Select(x => Value(x, key)).FirstOrDefault(x => x != "") ?? "";
             var cores = el.AncestorsAndSelf().SelectMany(x => x.Elements("processor")).Select(x => Value(x, "Dcore"))
                          .Where(x => x != "").Distinct();
-            devices.Add(new(name, Inherit("Dvendor").Split(':')[0], Inherit("Dfamily"), string.Join(" / ", cores), e.Id));
+            devices.Add(new(devName, Inherit("Dvendor").Split(':')[0], Inherit("Dfamily"), string.Join(" / ", cores), entry.Id));
         }
-        return new(Value(rel, "version"), Text("description"), Text("url"), Value(rel, "url"), devices.Distinct().ToArray())
+        var data = new Descriptor(version, Text("description"), url, Value(rel!, "url"), devices.Distinct().ToArray())
         {
             Boards = BoardCatalog.ReadBoards(root),
             Examples = BoardCatalog.ReadExamples(root)
         };
+        return (entry, data);
     }
 }
 
@@ -192,7 +209,28 @@ public sealed class Catalog(string root, string cache)
         foreach (var (key, versions) in installed.Where(x => !known.Contains(x.Key)))
         {
             var split = key.Split('.', 2);
-            packs.Add(new(new(split[0], split[1], "", "", false), null, versions.ToArray()));
+            var localEntry = new Entry(split[0], split[1], "", "", false);
+            Descriptor? localData = null;
+            string? newest = versions.OrderByDescending(v => v, Comparer<string>.Create((a, b) =>
+                a == b ? 0 : History.IsNewer(a, b) ? 1 : History.IsNewer(b, a) ? -1 : StringComparer.OrdinalIgnoreCase.Compare(a, b)))
+                .FirstOrDefault();
+            if (newest != null && History.ValidVersion(newest))
+            {
+                try
+                {
+                    var pdscPath = Path.Combine(root, split[0], split[1], newest, key + ".pdsc");
+                    if (File.Exists(pdscPath))
+                    {
+                        using var input = File.OpenRead(pdscPath);
+                        localData = Parse.Pdsc(input, localEntry);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or XmlException or UnauthorizedAccessException)
+                {
+                    errors.Enqueue(key + " · " + ex.Message);
+                }
+            }
+            packs.Add(new(localEntry, localData, versions.ToArray()));
         }
         if (parsed > 0 || previous.Count != fresh.Count)
         {

@@ -1,0 +1,73 @@
+<Window x:Class="FastKeil.SettingsWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="FastKeil · 网络与镜像设置"
+ WindowStartupLocation="CenterOwner" Width="680" Height="620" MinWidth="560" MinHeight="520"
+ Background="#F2F5F8" Foreground="{StaticResource Ink}" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13"
+ UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+ <DockPanel Margin="20">
+  <DockPanel DockPanel.Dock="Bottom" Margin="0,14,0,0">
+   <Button DockPanel.Dock="Left" Content="恢复默认" Click="ResetDefaults"/>
+   <Button DockPanel.Dock="Right" Content="保存" Style="{StaticResource Primary}" Click="Save" MinWidth="82"/>
+   <Button DockPanel.Dock="Right" Margin="0,0,10,0" IsCancel="True" Content="取消" MinWidth="74"/>
+   <TextBlock x:Name="ErrorText" Foreground="#B3362B" VerticalAlignment="Center" Margin="12,0" TextWrapping="Wrap"/>
+  </DockPanel>
+  <ScrollViewer VerticalScrollBarVisibility="Auto">
+   <StackPanel>
+    <Border Style="{StaticResource Panel}" Padding="16" Margin="0,0,0,12">
+     <StackPanel>
+      <TextBlock Text="网络代理" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,10"/>
+      <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+       <RadioButton x:Name="ProxySystem" GroupName="Proxy" Content="跟随系统代理" Margin="0,0,18,0" Checked="ProxyChanged"/>
+       <RadioButton x:Name="ProxyDirect" GroupName="Proxy" Content="直连（不使用代理）" Margin="0,0,18,0" Checked="ProxyChanged"/>
+       <RadioButton x:Name="ProxyCustom" GroupName="Proxy" Content="自定义代理" Checked="ProxyChanged"/>
+      </StackPanel>
+      <TextBlock Text="代理地址（支持 http://、https://、socks5://，可在地址中包含 user:pass@）" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,0,0,6"/>
+      <TextBox x:Name="ProxyAddress" Padding="8,6" BorderBrush="{StaticResource Line}" ToolTip="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"/>
+     </StackPanel>
+    </Border>
+
+    <Border Style="{StaticResource Panel}" Padding="16" Margin="0,0,0,12">
+     <StackPanel>
+      <TextBlock Text="索引源与超时" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,10"/>
+      <TextBlock Text="主索引地址（index.pidx）" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,0,0,6"/>
+      <TextBox x:Name="IndexUrl" Padding="8,6" BorderBrush="{StaticResource Line}" Margin="0,0,0,12"/>
+      <Grid>
+       <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="100"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+       <TextBlock Text="单次下载超时（秒）" VerticalAlignment="Center" Margin="0,0,10,0"/>
+       <TextBox x:Name="TimeoutSeconds" Grid.Column="1" Padding="8,5" BorderBrush="{StaticResource Line}"/>
+       <CheckBox x:Name="FallbackToOrigin" Grid.Column="2" Content="镜像或自定义源失败时自动回退到官方源站" VerticalAlignment="Center" Margin="18,0,0,0"/>
+      </Grid>
+     </StackPanel>
+    </Border>
+
+    <Border Style="{StaticResource Panel}" Padding="16">
+     <StackPanel>
+      <DockPanel Margin="0,0,0,6">
+       <Button DockPanel.Dock="Right" Content="删除选中" Padding="10,4" Click="RemoveMirror"/>
+       <TextBlock Text="自定义镜像源映射" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
+      </DockPanel>
+      <TextBlock Text="按 URL 前缀将软件包或描述文件地址重写为镜像地址（例如 https://www.keil.com/pack/ → https://mirror.example.com/keil/pack/）"
+       Foreground="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10"/>
+      <Grid Margin="0,0,0,10">
+       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+       <StackPanel>
+        <TextBlock Text="原地址前缀" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,0,0,4"/>
+        <TextBox x:Name="SourcePrefix" Padding="7,5" BorderBrush="{StaticResource Line}"/>
+       </StackPanel>
+       <StackPanel Grid.Column="2">
+        <TextBlock Text="镜像地址前缀" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,0,0,4"/>
+        <TextBox x:Name="MirrorPrefix" Padding="7,5" BorderBrush="{StaticResource Line}"/>
+       </StackPanel>
+       <Button Grid.Column="4" Content="添加规则" VerticalAlignment="Bottom" Padding="12,5" Click="AddMirror"/>
+      </Grid>
+      <DataGrid x:Name="MirrorsGrid" Height="130" SelectionMode="Single" RowHeight="32">
+       <DataGrid.Columns>
+        <DataGridTextColumn Header="原地址前缀" Binding="{Binding SourcePrefix}" Width="*"/>
+        <DataGridTextColumn Header="镜像地址前缀" Binding="{Binding MirrorPrefix}" Width="*"/>
+       </DataGrid.Columns>
+      </DataGrid>
+     </StackPanel>
+    </Border>
+   </StackPanel>
+  </ScrollViewer>
+ </DockPanel>
+</Window>

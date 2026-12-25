@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Windows;
 using System.Windows.Input;
@@ -10,7 +11,8 @@ namespace FastKeil;
 public partial class App : Application
 {
     readonly Mutex single = new(false, @"Local\FastKeil.PackManager");
-    static readonly HttpClient Client = new() { Timeout = Timeout.InfiniteTimeSpan };
+    HttpClient? client;
+
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -39,11 +41,28 @@ public partial class App : Application
             var root = File.ReadLines(Path.Combine(uv, "..", "TOOLS.INI"))
                 .First(x => x.StartsWith("RTEPATH=", StringComparison.OrdinalIgnoreCase)).Substring(8).Trim().Trim('"');
             var cli = Path.GetFullPath(Path.Combine(uv, "..", "ARM", "cmsis-toolbox", "bin", "cpackget.exe"));
-            Client.DefaultRequestHeaders.UserAgent.ParseAdd("FastKeil/1.0");
-            var service = new Transfers(new Catalog(root, Path.Combine(home, "catalog-v2.json")), root, folder, cli, Client, LicenseWindow.Confirm);
-            MainWindow = new MainWindow(service, original, folder, root, Path.Combine(uv, "UV4.exe"));
+            var settings = new SettingsStore(Path.Combine(home, "settings.json"));
+            var handler = new SocketsHttpHandler
+            {
+                Proxy = new DynamicWebProxy(() => settings.Current),
+                UseProxy = true,
+                AutomaticDecompression = DecompressionMethods.All,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+            };
+            client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("FastKeil/1.0");
+            var service = new Transfers(
+                new Catalog(root, Path.Combine(home, "catalog-v3.json")),
+                root, folder, cli, client, LicenseWindow.Confirm, () => settings.Current);
+            MainWindow = new MainWindow(service, original, folder, root, Path.Combine(uv, "UV4.exe"), settings);
             MainWindow.Show();
         }
         catch (Exception ex) { MessageBox.Show(ex.Message, "FastKeil"); Shutdown(1); }
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        client?.Dispose();
+        base.OnExit(e);
     }
 }

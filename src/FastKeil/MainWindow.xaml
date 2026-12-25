@@ -3,7 +3,8 @@
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="FastKeil  ·  Pack Manager"
  Width="1240" Height="780" MinWidth="1020" MinHeight="660" WindowStartupLocation="CenterScreen"
  Background="#F2F5F8" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13" Foreground="{StaticResource Ink}"
- UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+ UseLayoutRounding="True" TextOptions.TextFormattingMode="Display"
+ AllowDrop="True" PreviewDragOver="WindowDragOver" PreviewDragLeave="WindowDragLeave" Drop="WindowDrop">
  <Window.Resources>
   <Style x:Key="Mode" TargetType="RadioButton">
    <Setter Property="Cursor" Value="Hand"/><Setter Property="FontWeight" Value="SemiBold"/>
@@ -168,7 +169,9 @@
      <ComboBox x:Name="Workers" SelectedIndex="2" Width="52" Margin="9,4,18,4" VerticalContentAlignment="Center">
       <ComboBoxItem>2</ComboBoxItem><ComboBoxItem>4</ComboBoxItem><ComboBoxItem>6</ComboBoxItem><ComboBoxItem>8</ComboBoxItem><ComboBoxItem>12</ComboBoxItem>
      </ComboBox>
+     <Button x:Name="ImportPack" Click="ImportLocalPacks" Margin="0,0,8,0" ToolTip="导入本地 .pack 安装包（也支持直接拖放到窗口）" Content="导入本地包"/>
      <Button Click="OpenDownloads"><StackPanel Orientation="Horizontal"><Path Stroke="#486077" Data="M1,2H7L9,4H17V14H1Z M1,6H17" StrokeLineJoin="Round" StrokeThickness="1.4" VerticalAlignment="Center" Margin="0,0,8,0"/><TextBlock Text="下载目录"/></StackPanel></Button>
+     <Button x:Name="SettingsBtn" Click="OpenSettings" Margin="8,0,0,0" Content="设置" ToolTip="网络代理与自定义镜像源"/>
      <Button Click="OpenOriginal" x:Name="Original" Margin="8,0,12,0" Content="打开原版"/>
      <Button Click="Refresh" x:Name="Sync" Style="{StaticResource Primary}"><StackPanel Orientation="Horizontal"><Path Stroke="White" StrokeThickness="1.5" Data="M2,8 A6.5,6.5 0 0 1 14,5 L14,1 M14,5H10 M14,9 A6.5,6.5 0 0 1 2,12 V16 M2,12H6" Margin="0,0,9,0" VerticalAlignment="Center"/><TextBlock Text="同步索引"/></StackPanel></Button>
     </StackPanel>
@@ -373,9 +376,10 @@
   <Border Grid.Row="3" Style="{StaticResource Panel}" Margin="20,0,20,0" Padding="10,6">
    <DockPanel>
     <Button x:Name="Stop" Content="取消任务" Padding="10,4" DockPanel.Dock="Right" VerticalAlignment="Top" Click="Cancel"/>
+    <Button x:Name="RetryAll" Content="重试失败项" Padding="10,4" Margin="0,0,8,0" DockPanel.Dock="Right" VerticalAlignment="Top" Visibility="Collapsed" Click="RetryFailed"/>
     <Expander x:Name="Queue" VerticalContentAlignment="Center" Padding="4">
      <Expander.Header><TextBlock x:Name="QueueTitle" Text="任务记录" FontWeight="SemiBold" Margin="4,1"/></Expander.Header>
-     <DataGrid x:Name="Jobs" Height="100" Margin="0,6,0,0" RowHeight="29" CanUserSortColumns="False">
+     <DataGrid x:Name="Jobs" Height="116" Margin="0,6,0,0" RowHeight="31" CanUserSortColumns="False">
       <DataGrid.RowStyle>
        <Style TargetType="DataGridRow">
         <Setter Property="ToolTip" Value="{Binding Note}"/>
@@ -388,6 +392,23 @@
        <DataGridTextColumn Header="任务" Binding="{Binding Name}" Width="2*"/>
        <DataGridTextColumn Header="状态" Binding="{Binding State}" Width="104"/>
        <DataGridTextColumn Header="详情" Binding="{Binding Note}" Width="3*"/>
+       <DataGridTemplateColumn Header="操作" Width="74">
+        <DataGridTemplateColumn.CellTemplate>
+         <DataTemplate>
+          <Button Content="重试" Padding="8,2" FontSize="12" Click="RetryOne"
+           IsEnabled="{Binding Ready,RelativeSource={RelativeSource AncestorType=Window}}">
+           <Button.Style>
+            <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+             <Setter Property="Visibility" Value="Collapsed"/>
+             <Style.Triggers>
+              <DataTrigger Binding="{Binding CanRetry}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+             </Style.Triggers>
+            </Style>
+           </Button.Style>
+          </Button>
+         </DataTemplate>
+        </DataGridTemplateColumn.CellTemplate>
+       </DataGridTemplateColumn>
       </DataGrid.Columns>
      </DataGrid>
     </Expander>
@@ -398,5 +419,18 @@
    <ProgressBar x:Name="Busy" DockPanel.Dock="Left" Height="4" Width="65" Margin="0,0,12,0" Foreground="{StaticResource Accent}" IsIndeterminate="True"/>
    <TextBlock x:Name="Status" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{StaticResource Muted}" FontSize="12"/>
   </DockPanel>
+  <Border x:Name="DropOverlay" Grid.RowSpan="5" Background="#DCECF7F6" Visibility="Collapsed" IsHitTestVisible="False">
+   <Border Margin="36" CornerRadius="14" BorderBrush="{StaticResource Accent}" BorderThickness="2" Background="#F5FFFFFF"
+    HorizontalAlignment="Center" VerticalAlignment="Center" Padding="42,28">
+    <StackPanel HorizontalAlignment="Center">
+     <Path Stroke="{StaticResource Accent}" StrokeThickness="1.8" StrokeLineJoin="Round" HorizontalAlignment="Center" Margin="0,0,0,12"
+      Data="M18,4 V22 M10,14 L18,22 L26,14 M4,24 V30 H32 V24" Width="36" Height="34" Stretch="Uniform"/>
+     <TextBlock x:Name="DropHint" Text="松开鼠标以导入并安装本地 .pack 软件包" FontSize="18" FontWeight="SemiBold"
+      Foreground="{StaticResource Accent}" HorizontalAlignment="Center"/>
+     <TextBlock Text="安装前将校验包内描述文件与许可，不会覆盖已安装的其他版本" FontSize="13"
+      Foreground="{StaticResource Muted}" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+    </StackPanel>
+   </Border>
+  </Border>
  </Grid>
 </Window>

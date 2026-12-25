@@ -10,7 +10,9 @@ Windows x64 的 µVision Pack Installer 前端。打开 FastKeil.sln，将 src/F
 - 右上角可选 2、4、6、8、12 路并发。Ctrl 或 Shift 多选后，底部提供“批量下载”“批量安装”和“批量更新”。批量按钮按包去重后操作索引版本，行尾按钮始终只操作所在行的版本。
 - FastKeil 在安装前显示实际归档内的许可。选择“跳过此包”会保留下载文件。默认只装主包，如需一并安装声明的依赖，请在确认窗口中明确勾选依赖选项。cpackget 在后台运行，失败信息可在任务记录中查看。
 - “同步索引”从 Keil 下载 index.pidx，并发同步新增、缺失、描述异常、来源变更或版本不同的 PDSC。同步不自动升级已装包。在“可更新”筛选中选择所需包再安装。
-- 展开任务记录查看结果，悬停可读完整信息。取消会中断下载并跳过后续安装，正在写入仓库的 cpackget 会继续直至退出。请勿同时运行其他 Pack 写入工具。
+- 展开任务记录查看结果，悬停可读完整信息。失败的同步、下载、安装或卸载项支持在行尾单独点击“重试”，也可点击右上角“重试失败项”批量重试。取消会中断下载并跳过后续安装，正在写入仓库的 cpackget 会继续直至退出。请勿同时运行其他 Pack 写入工具。
+- 支持直接将本地 `.pack` 文件拖放到窗口中，或点击顶部“导入本地包”批量安装。导入前会校验压缩包路径安全、根目录 PDSC 以及包内许可与依赖，支持不在在线索引中的本地自定义包。
+- 点击顶部“设置”可配置网络代理（跟随系统代理、直连、自定义 HTTP/HTTPS/SOCKS5 代理）、自定义 `index.pidx` 主索引地址、URL 前缀镜像映射规则、单次下载超时，以及镜像失败时自动回退官方源站。设置保存在 `%LOCALAPPDATA%\FastKeil\settings.json`。
 - “更新”安装新的索引版本并保留旧版本，不会切换现有工程指定的版本。“卸载”保留其他版本和下载缓存。卸载前请确认工程不再需要该版本。
 - 原版入口可用于示例工程等。按住 Shift 启动或带参数启动时也会转交原版。
 
@@ -24,11 +26,11 @@ Windows x64 的 µVision Pack Installer 前端。打开 FastKeil.sln，将 src/F
 
 ## 目录与实现
 
-- src/FastKeil/App.xaml 管理通用外观，MainWindow.xaml 管理布局，MainWindow.xaml.cs 负责 UI 事件、搜索防抖与任务状态。FastKeil.Core/DeviceNode.cs 构建芯片树，FastKeil/PackRows.cs 管理包行、版本行和异步加载。
-- src/FastKeil.Core/Catalog.cs 解析和搜索本地数据，History.cs 按需读取版本详情，Transfers.cs 提供 IPackService 及下载、安装和卸载实现。独立启动时默认查找 %LOCALAPPDATA%\Keil_v5\UV4，Pack 路径读取自 TOOLS.INI 的 RTEPATH。
+- src/FastKeil/App.xaml 管理通用外观，MainWindow.xaml 管理布局，MainWindow.xaml.cs 负责 UI 事件、搜索防抖、本地包拖放与任务重试。SettingsWindow.xaml 管理代理与镜像设置。FastKeil.Core/DeviceNode.cs 构建芯片树，FastKeil/PackRows.cs 管理包行、版本行和异步加载。
+- src/FastKeil.Core/Catalog.cs 解析和搜索本地数据，History.cs 按需读取版本详情，Settings.cs 管理代理与镜像规则持久化，Transfers.cs 提供 IPackService 及下载、安装、本地包导入、重试和卸载实现。独立启动时默认查找 %LOCALAPPDATA%\Keil_v5\UV4，Pack 路径读取自 TOOLS.INI 的 RTEPATH。
 - FastKeil.Core/BoardCatalog.cs 从在线索引缓存和已安装包的实际 PDSC 关联开发板和示例。FastKeil.Core/ExampleCopy.cs 负责复制与 µVision 启动参数，FastKeil/Examples.cs 处理对应界面。
-- %LOCALAPPDATA%\FastKeil\catalog-v2.json 按 PDSC 路径、大小、修改时间缓存解析结果。关闭程序后可删除此文件以重建。
-- %LOCALAPPDATA%\FastKeil\Downloads 缓存下载的 .pack。仅使用 HTTPS，原 HTTP 地址会尝试升级到 HTTPS。下载完成后检查归档路径和 PDSC 身份、版本，不提供签名验证。
+- %LOCALAPPDATA%\FastKeil\catalog-v3.json 按 PDSC 路径、大小、修改时间缓存解析结果。关闭程序后可删除此文件以重建。
+- %LOCALAPPDATA%\FastKeil\Downloads 缓存下载及导入的 .pack。默认仅使用 HTTPS，原 HTTP 地址会尝试升级到 HTTPS（用户主动配置的自定义索引或镜像规则除外）。下载完成后检查归档路径和 PDSC 身份、版本，不提供签名验证。
 - 芯片库来自 .Web 下有效的 PDSC。安装状态按标准 Vendor/Name/Version 目录识别。历史版本可用性取决于厂商公开文件和本地缓存。启用前需有可用的本地 Pack 仓库。
 
 ## 构建和测试

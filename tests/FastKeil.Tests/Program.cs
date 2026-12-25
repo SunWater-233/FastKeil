@@ -87,14 +87,86 @@ try
     var after = catalog.Load(default);
     Check(handler.Peak == 2 && after.Parsed == 4 && after.Packs.Length == 5, "bounded concurrent metadata downloads");
     Check(log.Items.Count(j => j.Failed) == 1 && File.ReadAllText(old) == Pdsc("Pack0", "1.0.0"), "bad response isolated and original preserved");
+    var failedPdsc = log.Items.Single(j => j.Failed);
+    Check(failedPdsc.CanRetry && failedPdsc.Retry?.Kind == RetryKind.RefreshPdsc && failedPdsc.Retry.Entry?.Id == "Test.Pack0", "failed PDSC carries granular retry target");
     handler.Calls.Clear();
     handler.Respond = name => Encoding.UTF8.GetBytes(name == "index.pidx" ? Index(5, "2.0.0") : Pdsc(name.Split('.')[1], "2.0.0"));
-    await service.Refresh(after, 2, log, default);
+    var retryLog = new Recorder();
+    await service.Retry([failedPdsc.Retry!], after, 2, retryLog, default);
     var complete = catalog.Load(default);
-    Check(handler.Calls.Count == 2 && complete.Parsed == 1, "retry only missing/stale metadata");
+    Check(handler.Calls.Count == 1 && handler.Calls.Single() == "Test.Pack0.pdsc" && complete.Parsed == 1 &&
+        retryLog.Items.Any(j => j.Name == "Test.Pack0" && j.State == "已同步"), "single failed PDSC retried without refetching index");
     handler.Calls.Clear();
     await service.Refresh(complete, 2, log, default);
     Check(handler.Calls.Count == 1, "no unchanged PDSC refetch");
+    // Proxy, mirror rules, and settings persistence tests
+    var settingsPath = Path.Combine(root, "settings.json");
+    var store = new SettingsStore(settingsPath);
+    var customSettings = new NetworkSettings
+    {
+        ProxyMode = ProxyMode.Custom,
+        ProxyAddress = "socks5://alice:s3cr3t@127.0.0.1:1080",
+        IndexUrl = "https://mirror.test/pack/index.pidx",
+        Mirrors = [new("https://example.test", "https://mirror.test/packs")],
+        FallbackToOrigin = true,
+        TimeoutSeconds = 45
+    };
+    store.Save(customSettings);
+    var reloaded = SettingsStore.Load(settingsPath);
+    Check(reloaded.ProxyMode == ProxyMode.Custom && reloaded.ProxyAddress == customSettings.ProxyAddress &&
+        reloaded.Mirrors.Length == 1 && reloaded.EffectiveTimeoutSeconds == 45, "settings persistence round-trip");
+    var dynProxy = new DynamicWebProxy(() => store.Current);
+    var targetUri = new Uri("https://www.keil.com/pack/index.pidx");
+    var cred = dynProxy.Credentials?.GetCredential(targetUri, "Basic");
+    Check(!dynProxy.IsBypassed(targetUri) && dynProxy.GetProxy(targetUri)?.Scheme == "socks5" &&
+        cred?.UserName == "alice" && cred?.Password == "s3cr3t", "dynamic proxy and credentials");
+    store.Save(customSettings with { ProxyMode = ProxyMode.Direct });
+    Check(dynProxy.IsBypassed(targetUri), "direct proxy mode bypasses proxy");
+    Check(new NetworkSettings { ProxyMode = ProxyMode.Custom, ProxyAddress = "not-a-uri" }.Validate() != null, "invalid proxy rejected");
+    // Mirror routing and automatic fallback to origin
+    var mirrorUris = new ConcurrentQueue<string>();
+    var mirrorSettings = new NetworkSettings
+    {
+        Mirrors = [new("https://example.test/", "https://mirror.test/cdn/")],
+        FallbackToOrigin = true
+    };
+    var mirroredService = new Transfers(catalog, root, Path.Combine(root, "mirror-dl"), "unused", http, null, () => mirrorSettings);
+    handler.RespondUri = uri =>
+    {
+        mirrorUris.Enqueue(uri.AbsoluteUri);
+        if (uri.Host == "mirror.test") throw new HttpRequestException("mirror down");
+        return Zip("Pack0", "2.0.0");
+    };
+    var mirrorLog = new Recorder();
+    await mirroredService.Fetch([complete.Packs[0]], 1, false, mirrorLog, default);
+    Check(mirrorUris.ToArray().SequenceEqual(["https://mirror.test/cdn/Test.Pack0.2.0.0.pack", "https://example.test/Test.Pack0.2.0.0.pack"]) &&
+        mirrorLog.Items.Any(j => j.State == "已下载"), "mirror failure falls back to origin");
+    mirrorUris.Clear();
+    mirrorSettings = mirrorSettings with { FallbackToOrigin = false };
+    var noFallbackLog = new Recorder();
+    await mirroredService.Fetch([complete.Packs[1]], 1, false, noFallbackLog, default);
+    var failedDownload = noFallbackLog.Items.Single(j => j.Failed);
+    Check(mirrorUris.Count == 1 && mirrorUris.Single().StartsWith("https://mirror.test/cdn/") &&
+        failedDownload.CanRetry && failedDownload.Retry?.Kind == RetryKind.DownloadPack, "mirror without fallback reports retryable download failure");
+    handler.RespondUri = uri => Zip("Pack1", "2.0.0");
+    var retryDlLog = new Recorder();
+    await mirroredService.Retry([failedDownload.Retry!], complete, 1, retryDlLog, default);
+    Check(retryDlLog.Items.Any(j => j.Name == "Test.Pack1.2.0.0.pack" && j.State == "已下载"), "single failed download retried cleanly");
+    handler.RespondUri = null;
+    // Local .pack verification tests (including renamed file & path traversal rejection)
+    var renamedPack = Path.Combine(root, "downloaded_copy (1).pack");
+    File.WriteAllBytes(renamedPack, Zip("Pack0", "2.0.0"));
+    var verifiedLocal = Transfers.VerifyLocalPack(renamedPack);
+    Check(verifiedLocal.Id == "Test.Pack0" && verifiedLocal.Version == "2.0.0", "verify renamed local .pack");
+    var badZip = Path.Combine(root, "traversal.pack");
+    using (var badStream = File.Create(badZip))
+    using (var z = new ZipArchive(badStream, ZipArchiveMode.Create))
+    {
+        using var w = new StreamWriter(z.CreateEntry("../evil.txt").Open());
+        w.Write("x");
+    }
+    try { Transfers.VerifyLocalPack(badZip); throw new Exception("traversal accepted"); }
+    catch (InvalidDataException) { Check(true, "reject local .pack with path traversal"); }
     handler.Peak = 0;
     handler.Respond = name => Zip(name.Split('.')[1]);
     await service.Fetch(complete.Packs, 3, false, log, default);
@@ -167,6 +239,40 @@ try
         Check(confirmations == 2 && report.Items.Last().State == "已安装" && real.Read(default).Packs[1].Current, "confirmed licensed pack installed without terminal");
         await interactive.Remove(real.Read(default).Packs[1], report, default);
         Check(!report.Items.Last().Failed, "remove licensed test fixture");
+        // Local .pack drag-and-drop install + retry test (non-indexed custom vendor pack with renamed filename)
+        var customDrop = Path.Combine(root, "custom_local (1).pack");
+        File.WriteAllText(customDrop, "not-a-zip");
+        var localLog = new Recorder();
+        await interactive.InstallLocal([customDrop], localLog, default);
+        var failedLocal = localLog.Items.Single(j => j.Failed);
+        Check(failedLocal.CanRetry && failedLocal.Retry?.Kind == RetryKind.InstallLocalPack, "corrupt local .pack reports retryable failure");
+        using (var customStream = File.Create(customDrop))
+        using (var z = new ZipArchive(customStream, ZipArchiveMode.Create))
+        {
+            using (var lic = new StreamWriter(z.CreateEntry("LICENSE").Open())) lic.Write("Local custom license");
+            using (var pw = new StreamWriter(z.CreateEntry("CustomVendor.DropPack.pdsc").Open()))
+                pw.Write("""
+                    <package><vendor>CustomVendor</vendor><name>DropPack</name><description>Local dropped package</description><url>https://example.test/</url>
+                    <license>LICENSE</license><releases><release version="1.2.3"/></releases>
+                    <devices><family Dvendor="CustomVendor:1" Dfamily="C"><processor Dcore="M33"/><device Dname="CUSTOM100"/></family></devices></package>
+                    """);
+        }
+        var localConfirm = 0;
+        var localInteractive = new Transfers(catalog, root, folder, cli, http, (review, ct) =>
+        {
+            if (review.Text.Contains("Local custom license")) localConfirm++;
+            return Task.FromResult(InstallChoice.PackageOnly);
+        });
+        var localRetryLog = new Recorder();
+        await localInteractive.Retry([failedLocal.Retry!], real.Read(default), 1, localRetryLog, default);
+        var afterDrop = real.Read(default);
+        var droppedPack = afterDrop.Packs.SingleOrDefault(p => p.Entry.Id == "CustomVendor.DropPack");
+        Check(localConfirm == 1 && localRetryLog.Items.Any(j => j.State == "已安装") &&
+            droppedPack != null && droppedPack.Local.SequenceEqual(["1.2.3"]) &&
+            droppedPack.Data?.Summary == "Local dropped package" &&
+            afterDrop.Devices.Any(d => d.Name == "CUSTOM100"), "local .pack installed via retry and parsed by catalog");
+        await localInteractive.Remove(droppedPack! with { Entry = droppedPack!.Entry with { Version = "1.2.3" } }, report, default);
+        Check(!report.Items.Last().Failed, "remove local dropped pack fixture");
     }
     if (args.Contains("--local"))
     {
@@ -259,6 +365,7 @@ sealed class Recorder : IProgress<Job>
 sealed class Mock : HttpMessageHandler
 {
     public Func<string, byte[]> Respond = null!;
+    public Func<Uri, byte[]>? RespondUri;
     public readonly ConcurrentQueue<string> Calls = new();
     int running;
     public int Peak;
@@ -270,7 +377,8 @@ sealed class Mock : HttpMessageHandler
         try
         {
             await Task.Delay(80, ct);
-            return new() { Content = new ByteArrayContent(Respond(name)) };
+            byte[] data = RespondUri != null ? RespondUri(request.RequestUri!) : Respond(name);
+            return new() { Content = new ByteArrayContent(data) };
         }
         finally { lock (Calls) running--; }
     }
