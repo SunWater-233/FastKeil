@@ -21,6 +21,7 @@ add_library(FastKeil.ClangdBridge SHARED
     src/mini_json.cpp
     src/config.cpp
     src/clangd_client.cpp
+    src/snippet_expander.cpp
     src/bridge.cpp
     src/version.rc
     FastKeil.ClangdBridge.def
@@ -41,6 +42,7 @@ target_compile_options(FastKeil.ClangdBridge PRIVATE
 )
 target_link_libraries(FastKeil.ClangdBridge PRIVATE
     kernel32
+    user32
     advapi32
     shlwapi
 )
@@ -48,6 +50,9 @@ target_link_libraries(FastKeil.ClangdBridge PRIVATE
 add_executable(bridge_test
     tests/bridge_test.cpp
     src/encoding.cpp
+    src/mini_json.cpp
+    src/config.cpp
+    src/snippet_expander.cpp
 )
 target_include_directories(bridge_test PRIVATE src)
 target_compile_definitions(bridge_test PRIVATE
@@ -57,5 +62,5 @@ target_compile_definitions(bridge_test PRIVATE
     _ITERATOR_DEBUG_LEVEL=0
 )
 target_compile_options(bridge_test PRIVATE /W4 /utf-8 /EHsc /Zc:__cplusplus)
-target_link_libraries(bridge_test PRIVATE kernel32)
+target_link_libraries(bridge_test PRIVATE kernel32 user32 advapi32 shlwapi)
 add_dependencies(bridge_test FastKeil.ClangdBridge)

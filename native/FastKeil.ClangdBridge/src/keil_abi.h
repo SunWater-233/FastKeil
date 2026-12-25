@@ -12,8 +12,9 @@ namespace fk {
 
 // Callback invoked on UV4.exe (0x0071d840)
 // msgId:
-//   0x4a = dependency updated
-//   0x4b = syntax check results ready (param = TUData*)
+//   0x49 = syntax check results ready (param = TUData*, updates editor squiggles + skippedRanges + Error List)
+//   0x4a = dependency updated (param = TUData*)
+//   0x4b = syntax check skipped / unchanged (param = TUData*, refreshes Error List only)
 //   0x4c = code completion / calltip ready (param = TUData*)
 //   0x835 = status bar text (param = const char*)
 using UvCallbackFn = int(__cdecl*)(int msgId, void* param);

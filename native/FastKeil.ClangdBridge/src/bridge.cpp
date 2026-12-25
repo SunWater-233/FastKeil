@@ -2,6 +2,7 @@
 #include "config.h"
 #include "encoding.h"
 #include "keil_abi.h"
+#include "snippet_expander.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -179,6 +180,7 @@ public:
         if (initialized_) return;
 
         ConfigManager::Instance().Initialize(g_selfModule);
+        SnippetExpander::Instance().InstallOnCurrentThread();
         stopWorkers_.store(false);
         ccThread_ = std::thread(&BridgeManager::CompletionWorkerLoop, this);
         synThread_ = std::thread(&BridgeManager::SyntaxWorkerLoop, this);
@@ -360,6 +362,7 @@ private:
     ~BridgeManager() {
         // Avoid joining threads under Windows DLL_PROCESS_DETACH loader lock
         stopWorkers_.store(true);
+        SnippetExpander::Instance().DetachOnExit();
         client_.ForceTerminateOnExit();
         if (ccThread_.joinable()) ccThread_.detach();
         if (synThread_.joinable()) synThread_.detach();
@@ -367,6 +370,7 @@ private:
 
     void ShutdownLocked() {
         if (!initialized_) return;
+        SnippetExpander::Instance().Uninstall();
         stopWorkers_.store(true);
         ccQueueCv_.notify_all();
         synQueueCv_.notify_all();
@@ -708,8 +712,8 @@ private:
 
         UvCallbackFn cb = nullptr;
         WaitForSingleObject(task.tu->data.hMutex, INFINITE);
+        task.tu->data.diagMap2 = std::move(task.tu->data.diagMap);
         task.tu->data.diagMap.clear();
-        task.tu->data.diagMap2.clear();
         task.tu->data.skippedRanges.clear();
         if (!diagList.empty()) {
             task.tu->data.diagMap[task.tu->data.filePath] = std::move(diagList);
@@ -723,7 +727,7 @@ private:
                fileUtf8.c_str(), pd.items.size(), static_cast<long long>(ms));
 
         if (cb) {
-            cb(0x4b, &task.tu->data);
+            cb(0x49, &task.tu->data);
         }
     }
 

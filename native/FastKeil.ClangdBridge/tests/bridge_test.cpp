@@ -1,5 +1,6 @@
 #include "encoding.h"
 #include "keil_abi.h"
+#include "snippet_expander.h"
 
 #include <windows.h>
 #include <atomic>
@@ -39,7 +40,7 @@ int __cdecl MockUvCallback(int msgId, void* param) {
             g_lastHlStart = data->calltipHighlightStart;
             g_lastHlEnd = data->calltipHighlightEnd;
             g_ccCount.fetch_add(1);
-        } else if (msgId == 0x4b) {
+        } else if (msgId == 0x49) {
             g_lastDiagFiles = data->diagMap.size();
             g_lastDiagCount = 0;
             g_firstDiagMsg.clear();
@@ -248,7 +249,7 @@ int main() {
     }
     std::printf("[PASS] Function parameter calltip + highlight!\n");
 
-    // --- TEST 4: Dynamic syntax check (CheckSyntax -> callback 0x4b) ---
+    // --- TEST 4: Dynamic syntax check (CheckSyntax -> callback 0x49) ---
     std::string badCode =
         "#include \"my_hal.h\"\n"
         "void test_func(GPIO_TypeDef* gpio) {\n"
@@ -267,7 +268,7 @@ int main() {
     {
         std::unique_lock<std::mutex> lk(g_cbMu);
         if (!g_cbCv.wait_for(lk, std::chrono::seconds(6), [&] { return g_synCount.load() > prevSyn; })) {
-            std::printf("FAIL: Timed out waiting for CheckSyntax callback 0x4b\n");
+            std::printf("FAIL: Timed out waiting for CheckSyntax callback 0x49\n");
             return 1;
         }
     }
@@ -278,6 +279,30 @@ int main() {
         return 1;
     }
     std::printf("[PASS] Dynamic syntax checking (CheckSyntax)!\n");
+
+    // --- TEST 5: C/C++ Snippet Expansion ---
+    {
+        fk::ExpandedSnippet s;
+        if (!fk::ExpandCppSnippet("if", "    ", "  ", "\r\n", s) ||
+            s.text != "if () {\r\n      \r\n    }" || s.caretOffset != 4) {
+            std::printf("FAIL: 'if' snippet mismatch: '%s' caret=%zu\n", s.text.c_str(), s.caretOffset);
+            return 1;
+        }
+        if (!fk::ExpandCppSnippet("switch", "\t", "\t", "\n", s) ||
+            s.text.find("switch () {\n\t\tcase :") == std::string::npos || s.caretOffset != 8) {
+            std::printf("FAIL: 'switch' snippet mismatch\n");
+            return 1;
+        }
+        if (!fk::ExpandCppSnippet("while", "  ", "  ", "\r\n", s) || s.caretOffset != 7) {
+            std::printf("FAIL: 'while' snippet mismatch\n");
+            return 1;
+        }
+        if (fk::ExpandCppSnippet("not_a_snippet", "", "    ", "\n", s)) {
+            std::printf("FAIL: unexpected snippet match\n");
+            return 1;
+        }
+        std::printf("[PASS] C/C++ Snippet expansion templates (if/while/switch/...)!\n");
+    }
 
     // --- Clean teardown ---
     pRemove(mainPathAcp.c_str());

@@ -20,6 +20,7 @@ struct BridgeConfig {
     std::wstring compatHeader;  // %LOCALAPPDATA%\FastKeil\fastkeil_armcc_compat.h
     std::wstring armccIntrPath; // UV4\armcc_intr.h (if present)
     bool isUvClang = false;     // true if loaded as UvClang.dll (AC6)
+    bool snippetsEnabled = true;// C/C++ Tab snippet expansion (if/for/while/switch/...)
     int logLevel = 1;           // 0=off, 1=info, 2=debug
     std::vector<std::string> extraUserFlags;
 };
