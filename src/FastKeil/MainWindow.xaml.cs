@@ -439,11 +439,51 @@ public partial class MainWindow : Window
         if (!Ready || sender is not Button { DataContext: VersionRow row } button) return;
         Packs.SelectedItem = row;
         var r = row.Release;
+        if (button.Tag as string == "cache") { await DeleteCache(r.Target); return; }
         if (button.Tag as string == "download") { await Fetch(false, false, r); return; }
         if (!r.Target.Current) { await Fetch(true, row.IsUpdate, r); return; }
         if (MessageBox.Show(this, $"仅卸载 {r.Target.Entry.Id}  {r.Version}？\n\n{r.Location}\n\n依赖该版本的工程可能无法构建。其他版本和下载缓存将保留。",
             "确认卸载", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         await Run("正在卸载 " + r.Target.Entry.Id, (_, ct) => service.Remove(r.Target, inbox, ct));
+    }
+    async Task DeleteCache(Package target)
+    {
+        CachedArchive[] files;
+        try { files = await Task.Run(() => CachedArchive.Inspect(packRoot, folder, target)); }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "无法读取缓存", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        if (!Ready || !IsVisible) return;
+        if (files.Length == 0)
+        {
+            ShowMatches(target.Entry.Id);
+            Status.Text = "缓存文件已不存在，已刷新版本列表";
+            return;
+        }
+        var paths = string.Join("\n\n", files.Select(f => $"{f.FullName}\n{f.Size / 1048576d:N2} MB"));
+        var prompt = $"删除 {target.Entry.Id}  {target.Version} 的 {files.Length} 份下载缓存？\n\n{paths}\n\n" +
+            "已安装的软件包和其他版本将保留。再次安装时需重新下载或导入。";
+        if (MessageBox.Show(this, prompt, "确认删除缓存", MessageBoxButton.YesNo, MessageBoxImage.Warning,
+            MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        await Run("正在删除下载缓存", (_, ct) =>
+        {
+            foreach (var file in files)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    file.Delete();
+                    inbox.Report(new(file.FullName, "缓存已删除", $"{file.Size / 1048576d:N2} MB"));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    inbox.Report(new(file.FullName, "删除失败", ex.Message, true));
+                }
+            }
+            return Task.CompletedTask;
+        });
     }
     async void DownloadSelected(object sender, RoutedEventArgs e) => await Fetch(false);
     async void InstallSelected(object sender, RoutedEventArgs e) => await Fetch(true);

@@ -61,7 +61,8 @@ public sealed class Transfers(Catalog catalog, string root, string folder, strin
             string output = (await stderr + "\n" + await stdout).Trim();
             if (process.ExitCode != 0 || File.Exists(descriptor))
                 throw new IOException($"无法移除 {key}。cpackget 退出码 {process.ExitCode}  {output}");
-            progress.Report(new(key, "已卸载", "已保留下载缓存"));
+            progress.Report(new(key, "已卸载", CachedArchive.Paths(root, folder, target.Entry).Any(File.Exists)
+                ? "已保留下载缓存" : "无下载缓存"));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -116,8 +117,9 @@ public sealed class Transfers(Catalog catalog, string root, string folder, strin
         {
             string name = p.Entry.Archive;
             History.InstalledPath(root, p);
-            var file = Path.Combine(folder, name);
-            foreach (var cached in new[] { file, Path.Combine(root, ".Download", name) })
+            var paths = CachedArchive.Paths(root, folder, p.Entry);
+            var file = paths[0];
+            foreach (var cached in paths)
             {
                 if (!File.Exists(cached)) continue;
                 try

@@ -99,8 +99,7 @@ public static class History
             var meta = new Descriptor(version, Text(doc, "description"), baseUrl, custom, []);
             var target = new Package(entry, meta, pack.Local);
             string location = target.Current ? InstalledPath(root, target) : "";
-            bool cached = File.Exists(Path.Combine(folder, entry.Archive)) ||
-                          File.Exists(Path.Combine(root, ".Download", entry.Archive));
+            bool cached = CachedArchive.Paths(root, folder, entry).Any(File.Exists);
             string url = "";
             if (pack.Version.Length > 0 && (release != null || version == pack.Version))
             {

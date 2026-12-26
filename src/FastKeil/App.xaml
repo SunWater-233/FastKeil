@@ -25,14 +25,68 @@
     </ControlTemplate></Setter.Value>
    </Setter>
   </Style>
+  <Style x:Key="Panel" TargetType="Border">
+   <Setter Property="Background" Value="White"/><Setter Property="CornerRadius" Value="7"/>
+   <Setter Property="BorderBrush" Value="{StaticResource Line}"/><Setter Property="BorderThickness" Value="1"/>
+  </Style>
+  <Style x:Key="ToolbarChoice" TargetType="ComboBox">
+   <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+   <Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="ItemContainerStyle">
+    <Setter.Value><Style TargetType="ComboBoxItem">
+     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem">
+      <Border Name="Item" Background="Transparent" CornerRadius="4" Padding="0,5" Margin="0,1">
+       <ContentPresenter HorizontalAlignment="Center"/>
+      </Border>
+      <ControlTemplate.Triggers>
+       <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Item" Property="Background" Value="#EFF4F8"/></Trigger>
+       <Trigger Property="IsSelected" Value="True">
+        <Setter TargetName="Item" Property="Background" Value="#DAF2ED"/>
+        <Setter Property="Foreground" Value="{StaticResource Accent}"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+       </Trigger>
+      </ControlTemplate.Triggers>
+     </ControlTemplate></Setter.Value></Setter>
+    </Style></Setter.Value>
+   </Setter>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox">
+    <Grid>
+     <Border Name="Field" Background="White" BorderBrush="#CCD8E3" BorderThickness="1" CornerRadius="5" Padding="9,7">
+      <DockPanel>
+       <Path Name="Chevron" DockPanel.Dock="Right" Data="M1,1L5,5L9,1" Stroke="{StaticResource Muted}"
+        StrokeThickness="1.5" StrokeLineJoin="Round" VerticalAlignment="Center" RenderTransformOrigin=".5,.5"/>
+       <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+        VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,0,6,0"/>
+      </DockPanel>
+     </Border>
+     <ToggleButton Focusable="False" ClickMode="Press"
+      IsChecked="{Binding IsDropDownOpen,RelativeSource={RelativeSource TemplatedParent},Mode=TwoWay}">
+      <ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><Border Background="Transparent"/></ControlTemplate></ToggleButton.Template>
+     </ToggleButton>
+     <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" VerticalOffset="4"
+      AllowsTransparency="True" PopupAnimation="Fade" Focusable="False">
+      <Border Style="{StaticResource Panel}" Padding="4" Width="{Binding ActualWidth,RelativeSource={RelativeSource TemplatedParent}}">
+       <ScrollViewer MaxHeight="{TemplateBinding MaxDropDownHeight}" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+        <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
+       </ScrollViewer>
+      </Border>
+     </Popup>
+    </Grid>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Field" Property="BorderBrush" Value="#27A7B1"/></Trigger>
+     <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Field" Property="BorderBrush" Value="{StaticResource Accent}"/></Trigger>
+     <Trigger Property="IsDropDownOpen" Value="True">
+      <Setter TargetName="Field" Property="BorderBrush" Value="{StaticResource Accent}"/>
+      <Setter TargetName="Chevron" Property="RenderTransform"><Setter.Value><RotateTransform Angle="180"/></Setter.Value></Setter>
+     </Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Field" Property="Opacity" Value=".45"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
   <Style x:Key="Primary" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
    <Setter Property="Background" Value="{StaticResource Accent}"/>
    <Setter Property="BorderBrush" Value="{StaticResource Accent}"/>
    <Setter Property="Foreground" Value="White"/>
-  </Style>
-  <Style x:Key="Panel" TargetType="Border">
-   <Setter Property="Background" Value="White"/><Setter Property="CornerRadius" Value="7"/>
-   <Setter Property="BorderBrush" Value="{StaticResource Line}"/><Setter Property="BorderThickness" Value="1"/>
   </Style>
   <Style TargetType="DataGrid">
    <Setter Property="Background" Value="White"/><Setter Property="BorderThickness" Value="0"/>

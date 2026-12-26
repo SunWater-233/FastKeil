@@ -231,6 +231,42 @@ try
     handler.Respond = _ => Zip("Pack0", "1.0.0");
     await service.Fetch([list[1].Target], 1, false, log, default);
     Check(File.Exists(Path.Combine(folder, "Test.Pack0.1.0.0.pack")), "historical version download");
+    var cachedTarget = list[1].Target;
+    var sharedFolder = Directory.CreateDirectory(Path.Combine(root, ".Download")).FullName;
+    var sharedPack = Path.Combine(sharedFolder, cachedTarget.Entry.Archive);
+    var sharedPdsc = Path.ChangeExtension(sharedPack, "pdsc");
+    var ownPack = Path.Combine(folder, cachedTarget.Entry.Archive);
+    File.Copy(ownPack, sharedPack);
+    File.WriteAllText(sharedPdsc, Pdsc("Pack0", "1.0.0"));
+    var copies = CachedArchive.Inspect(root, folder, cachedTarget);
+    Check(copies.Length == 2 && copies.All(x => x.Size > 0), "preview both download caches");
+    using (File.OpenRead(sharedPack))
+    {
+        copies[0].Delete();
+        if (OperatingSystem.IsWindows())
+        {
+            try { copies[1].Delete(); throw new Exception("deleted locked file"); }
+            catch (IOException) { Check(File.Exists(sharedPack), "locked cache deletion reports failure"); }
+        }
+    }
+    Check(service.Versions(complete.Packs[0], default)[1].Cached &&
+        CachedArchive.Inspect(root, folder, cachedTarget).Single().FullName == sharedPack, "shared-only cache remains visible");
+    File.AppendAllText(sharedPack, "changed");
+    try { copies[1].Delete(); throw new Exception("deleted changed file"); }
+    catch (IOException) { Check(File.Exists(sharedPack), "reject changed cache after preview"); }
+    new FileInfo(sharedPack).IsReadOnly = true;
+    CachedArchive.Inspect(root, folder, cachedTarget).Single().Delete();
+    var refreshed = service.Versions(complete.Packs[0], default);
+    Check(!refreshed[1].Cached && refreshed[1].Downloadable && refreshed[0].Cached &&
+        File.Exists(sharedPdsc) && File.Exists(renamedPack), "only exact archive removed, other version, metadata and original retained");
+    try
+    {
+        CachedArchive.Inspect(root, folder, cachedTarget with { Entry = cachedTarget.Entry with { Vendor = "../Test" } });
+        throw new Exception("accepted unsafe archive");
+    }
+    catch (InvalidDataException) { Check(true, "reject unsafe cache paths"); }
+    await service.Fetch([cachedTarget], 1, false, log, default);
+    Check(File.Exists(ownPack), "download again after cache deletion");
     if (args.Contains("--cli"))
     {
         string cli = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -260,6 +296,9 @@ try
             File.Exists(Path.Combine(root, ".Download", "Test.Pack0.1.0.0.pack")), "exact uninstall retains latest version and cache");
         await real.Remove(list[1].Target, report, default);
         Check(report.Items.Last().Failed && real.Read(default).Packs[0].Current, "stale uninstall refused");
+        foreach (var file in CachedArchive.Inspect(root, folder, both)) file.Delete();
+        var installedRelease = real.Versions(real.Read(default).Packs[0], default).Single(x => x.Version == "2.0.0");
+        Check(installedRelease.Target.Current && !installedRelease.Cached, "deleting both archive copies preserves installed package");
         await real.Remove(history.Single(x => x.Version == "2.0.0").Target, report, default);
         Check(real.Read(default).Packs[0].Local.Length == 0, "last version removed");
         var licensed = complete.Packs[1];
@@ -394,6 +433,8 @@ finally
 {
     foreach (var file in temp.EnumerateFiles("*", SearchOption.AllDirectories))
         if (file.IsReadOnly) file.IsReadOnly = false;
+    foreach (var directory in temp.EnumerateDirectories("*", SearchOption.AllDirectories))
+        if (directory.Attributes.HasFlag(FileAttributes.ReadOnly)) directory.Attributes &= ~FileAttributes.ReadOnly;
     temp.Delete(true);
 }
 

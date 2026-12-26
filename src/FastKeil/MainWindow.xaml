@@ -146,12 +146,15 @@
     <TextBlock Grid.Column="2" Text="{Binding Release.Date}" ToolTip="发布日期" Style="{StaticResource Cell}" FontSize="12"/>
     <TextBlock Grid.Column="3" Text="{Binding Status}" Style="{StaticResource Cell}" x:Name="versionState"/>
     <StackPanel Orientation="Horizontal" Grid.Column="4" VerticalAlignment="Center" IsEnabled="{Binding Ready,RelativeSource={RelativeSource AncestorType=Window}}">
+     <Button x:Name="deleteCache" Visibility="Hidden" Content="删除缓存" Tag="cache" Click="RowAction"
+      ToolTip="仅删除此版本的下载缓存，保留已安装的软件包" Foreground="#B03F33" BorderBrush="#F0CBC5" Padding="9,4" FontSize="12" Margin="0,0,7,0"/>
      <Button Content="下载" Tag="download" ToolTip="仅下载此版本" Click="RowAction" Padding="11,4" FontSize="12" IsEnabled="{Binding Release.Downloadable}" Margin="0,0,7,0"/>
      <Button Content="{Binding Action}" ToolTip="{Binding Tip}" x:Name="execute" IsEnabled="{Binding CanAct}" Click="RowAction" Padding="10,4" FontSize="12" MinWidth="58" Style="{StaticResource Primary}"/>
     </StackPanel>
    </Grid>
    <DataTemplate.Triggers>
     <DataTrigger Binding="{Binding Release.Latest}" Value="True"><Setter TargetName="latest" Property="Visibility" Value="Visible"/></DataTrigger>
+    <DataTrigger Binding="{Binding Release.Cached}" Value="True"><Setter TargetName="deleteCache" Property="Visibility" Value="Visible"/></DataTrigger>
     <DataTrigger Binding="{Binding Installed}" Value="True">
      <Setter TargetName="execute" Property="Background" Value="#FFF7F6"/><Setter TargetName="execute" Property="BorderBrush" Value="#F0CBC5"/>
      <Setter TargetName="execute" Property="Foreground" Value="#B03F33"/><Setter TargetName="versionState" Property="Foreground" Value="#008165"/>
@@ -166,7 +169,8 @@
    <DockPanel>
     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
      <TextBlock Text="并发下载" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
-     <ComboBox x:Name="Workers" SelectedIndex="2" Width="52" Margin="9,4,18,4" VerticalContentAlignment="Center">
+     <ComboBox x:Name="Workers" Style="{StaticResource ToolbarChoice}" AutomationProperties.Name="并发下载"
+      SelectedIndex="2" Width="62" Margin="9,0,16,0">
       <ComboBoxItem>2</ComboBoxItem><ComboBoxItem>4</ComboBoxItem><ComboBoxItem>6</ComboBoxItem><ComboBoxItem>8</ComboBoxItem><ComboBoxItem>12</ComboBoxItem>
      </ComboBox>
      <Button x:Name="ImportPack" Click="ImportLocalPacks" Margin="0,0,8,0" ToolTip="导入本地 .pack 安装包（也支持直接拖放到窗口）" Content="导入本地包"/>
