@@ -1,6 +1,7 @@
 #include "editor_assist.h"
 
 #include "config.h"
+#include "encoding.h"
 #include "scintilla_bridge.h"
 
 #include <cctype>
@@ -12,108 +13,24 @@ namespace {
 
 constexpr UINT kRetriggerDebounceMs = 110;
 
-bool RenderTemplate(std::string_view tmpl,
-                    std::string_view baseIndent,
-                    std::string_view unitIndent,
-                    std::string_view eol,
-                    ExpandedSnippet& out) {
-    out.text.clear();
-    out.caretOffset = 0;
-    bool hasCaret = false;
-    out.text.reserve(tmpl.size() + baseIndent.size() * 4 + 32);
-
-    for (char c : tmpl) {
-        if (c == '|') {
-            if (!hasCaret) {
-                out.caretOffset = out.text.size();
-                hasCaret = true;
-            }
-        } else if (c == '\n') {
-            out.text.append(eol);
-            out.text.append(baseIndent);
-        } else if (c == '\t') {
-            out.text.append(unitIndent);
-        } else {
-            out.text.push_back(c);
-        }
-    }
-    if (!hasCaret) out.caretOffset = out.text.size();
-    return true;
-}
-
-std::string UnescapeTemplate(std::string_view raw) {
-    std::string out;
-    out.reserve(raw.size());
-    for (size_t i = 0; i < raw.size(); ++i) {
-        if (raw[i] == '\\' && i + 1 < raw.size()) {
-            char next = raw[++i];
-            if (next == 'n') out.push_back('\n');
-            else if (next == 't') out.push_back('\t');
-            else if (next == '\\') out.push_back('\\');
-            else {
-                out.push_back('\\');
-                out.push_back(next);
-            }
-        } else {
-            out.push_back(raw[i]);
-        }
-    }
-    return out;
-}
-
 std::string_view TrimWs(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.remove_prefix(1);
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.remove_suffix(1);
     return s;
 }
 
+// Only offer triggers in positions where Tab can actually replace the identifier.
+std::string_view SnippetPrefix(std::string_view line, size_t col) {
+    if (col == 0 || col > line.size() || !TrimWs(line.substr(col)).empty()) return {};
+    size_t start = col;
+    while (start && sci::IsIdentChar(line[start - 1])) --start;
+    auto before = TrimWs(line.substr(0, start));
+    if (before.starts_with('#') || before.ends_with('.') || before.ends_with('>') ||
+        before.ends_with(':') || before.ends_with('#')) return {};
+    return line.substr(start, col - start);
+}
+
 } // namespace
-
-std::map<std::string, std::string> ParseCustomSnippetsIni(std::string_view iniContent) {
-    std::map<std::string, std::string> result;
-    size_t pos = 0;
-    while (pos < iniContent.size()) {
-        size_t nl = iniContent.find('\n', pos);
-        if (nl == std::string_view::npos) nl = iniContent.size();
-        std::string_view line = TrimWs(iniContent.substr(pos, nl - pos));
-        pos = nl + 1;
-        if (line.empty() || line[0] == ';' || line[0] == '#' || line[0] == '[') continue;
-        size_t eq = line.find('=');
-        if (eq == std::string_view::npos) continue;
-        std::string_view key = TrimWs(line.substr(0, eq));
-        std::string_view val = line.substr(eq + 1);
-        while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
-        if (key.empty() || val.empty()) continue;
-        result[std::string(key)] = UnescapeTemplate(val);
-    }
-    return result;
-}
-
-bool ExpandCppSnippet(std::string_view keyword,
-                      std::string_view baseIndent,
-                      std::string_view unitIndent,
-                      std::string_view eol,
-                      ExpandedSnippet& out,
-                      const std::map<std::string, std::string>* customTemplates) {
-    if (customTemplates) {
-        auto it = customTemplates->find(std::string(keyword));
-        if (it != customTemplates->end()) {
-            return RenderTemplate(it->second, baseIndent, unitIndent, eol, out);
-        }
-    }
-    if (keyword == "if")     return RenderTemplate("if (|) {\n\t\n}", baseIndent, unitIndent, eol, out);
-    if (keyword == "ife")    return RenderTemplate("if (|) {\n\t\n} else {\n\t\n}", baseIndent, unitIndent, eol, out);
-    if (keyword == "else")   return RenderTemplate("else {\n\t|\n}", baseIndent, unitIndent, eol, out);
-    if (keyword == "elif")   return RenderTemplate("else if (|) {\n\t\n}", baseIndent, unitIndent, eol, out);
-    if (keyword == "while")  return RenderTemplate("while (|) {\n\t\n}", baseIndent, unitIndent, eol, out);
-    if (keyword == "for")    return RenderTemplate("for (|) {\n\t\n}", baseIndent, unitIndent, eol, out);
-    if (keyword == "fori")   return RenderTemplate("for (int i = 0; i < |; i++) {\n\t\n}", baseIndent, unitIndent, eol, out);
-    if (keyword == "do")     return RenderTemplate("do {\n\t|\n} while ();", baseIndent, unitIndent, eol, out);
-    if (keyword == "switch") return RenderTemplate("switch (|) {\n\tcase :\n\t\tbreak;\n\tdefault:\n\t\tbreak;\n}", baseIndent, unitIndent, eol, out);
-    if (keyword == "struct") return RenderTemplate("typedef struct {\n\t|\n} ;", baseIndent, unitIndent, eol, out);
-    if (keyword == "enum")   return RenderTemplate("typedef enum {\n\t|\n} ;", baseIndent, unitIndent, eol, out);
-    return false;
-}
 
 bool ShouldInsertFunctionParens(std::string_view lineText,
                                 size_t caretCol,
@@ -161,25 +78,11 @@ void EditorAssist::SetDirectCompletionCallbacks(HasActiveTuCheck hasTuCheck, Dir
     directHandler_ = std::move(handler);
 }
 
-void EditorAssist::LoadCustomSnippets() {
-    customSnippets_.clear();
-    const auto& dataDir = ConfigManager::Instance().Config().dataDir;
-    if (dataDir.empty()) return;
-    std::wstring path = dataDir + L"\\snippets.ini";
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    LARGE_INTEGER sz{};
-    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 1024 * 1024) {
-        std::string content(static_cast<size_t>(sz.QuadPart), '\0');
-        DWORD rd = 0;
-        if (ReadFile(h, content.data(), static_cast<DWORD>(content.size()), &rd, nullptr)) {
-            content.resize(rd);
-            customSnippets_ = ParseCustomSnippetsIni(content);
-            LogMsg(1, "Loaded %zu custom snippet(s) from snippets.ini", customSnippets_.size());
-        }
-    }
-    CloseHandle(h);
+std::unordered_set<std::string> EditorAssist::SnippetCandidates(std::string_view line, size_t caretCol) {
+    const auto prefix = SnippetPrefix(line, caretCol);
+    if (prefix.empty() || !ConfigManager::Instance().Config().snippetsEnabled) return {};
+
+    return snippets_.Candidates(prefix);
 }
 
 void EditorAssist::InstallOnCurrentThread() {
@@ -195,9 +98,10 @@ void EditorAssist::InstallOnCurrentThread() {
                 CloseHandle(hGuard);
             } else {
                 ownedSnippetGuard_ = hGuard;
-                LoadCustomSnippets();
             }
         }
+        // Both AC5 and AC6 publish candidates even though only one DLL handles Tab.
+        snippets_.Initialize(cfg.dataDir);
     }
 
     showPopupMsg_ = RegisterWindowMessageW(L"FastKeil_ShowAutoC_v1");
@@ -380,7 +284,7 @@ void EditorAssist::OnRetriggerTimer(HWND hwnd) {
         --wordStart;
     }
     size_t wordLen = col - wordStart;
-    if (wordLen < 3) return;
+    if (wordLen == 0) return;
 
     std::string typedPrefix = lineText.substr(wordStart, wordLen);
     if (std::isdigit(static_cast<unsigned char>(typedPrefix[0]))) return;
@@ -394,6 +298,7 @@ void EditorAssist::OnRetriggerTimer(HWND hwnd) {
         const auto selected = sci::GetAutoCSelectedWord(hwnd);
         if (_strnicmp(selected.c_str(), typedPrefix.c_str(), wordLen) == 0) return;
     }
+    if (wordLen < 3 && SnippetCandidates(lineText, col).empty()) return;
 
     std::string fullBuf;
     if (!sci::ReadDocument(hwnd, fullBuf) || fullBuf.empty()) return;
@@ -581,56 +486,31 @@ bool EditorAssist::TryHandleTabOnScintilla(HWND hwnd) {
     if (!sci::ReadLine(hwnd, line0, lineText)) return false;
 
     size_t col = static_cast<size_t>(pos - lineStart);
-    if (col == 0 || col > lineText.size()) return false;
-
-    for (size_t i = col; i < lineText.size(); ++i) {
-        char c = lineText[i];
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
-    }
-
-    size_t indentEnd = 0;
-    while (indentEnd < lineText.size() && (lineText[indentEnd] == ' ' || lineText[indentEnd] == '\t')) {
-        ++indentEnd;
-    }
-    if (indentEnd < lineText.size() && lineText[indentEnd] == '#') return false;
-
-    size_t wordStart = col;
-    while (wordStart > 0 && sci::IsIdentChar(lineText[wordStart - 1])) {
-        --wordStart;
-    }
-    if (wordStart == col) return false;
-
-    if (wordStart > 0) {
-        char prev = lineText[wordStart - 1];
-        if (prev == '.' || prev == '>' || prev == '#' || prev == ':') return false;
-    }
+    std::string typedWord(SnippetPrefix(lineText, col));
+    if (typedWord.empty()) return false;
+    size_t wordStart = col - typedWord.size();
 
     if (sci::IsForbiddenCppStyle(sci::GetStyleAt(hwnd, lineStart + static_cast<LRESULT>(wordStart)))) return false;
 
-    std::string typedWord = lineText.substr(wordStart, col - wordStart);
-    std::string targetKeyword = typedWord;
-
     bool autoCActive = sci::IsAutoCActive(hwnd);
-    if (autoCActive) {
-        std::string selected = sci::GetAutoCSelectedWord(hwnd);
-        if (!selected.empty()) targetKeyword = selected;
-    }
+    std::string targetKeyword = autoCActive ? sci::GetAutoCSelectedWord(hwnd) : typedWord;
+    if (!targetKeyword.starts_with(typedWord)) targetKeyword = typedWord;
 
     std::string unitIndent = sci::GetIndentUnit(hwnd);
     const char* eol = sci::GetEolString(hwnd);
-    std::string_view baseIndent(lineText.data(), indentEnd);
+    std::string_view baseIndent(lineText.data(), lineText.find_first_not_of(" \t"));
 
+    const auto title = sci::ReadWindowTitle(hwnd);
+    const auto fileName = WideToUtf8(title.substr(title.find_last_of(L"\\/") + 1));
     ExpandedSnippet expanded;
-    if (!ExpandCppSnippet(targetKeyword, baseIndent, unitIndent, eol, expanded, &customSnippets_)) {
-        return false;
-    }
+    if (!snippets_.Expand(typedWord, targetKeyword, baseIndent, unitIndent, eol, fileName, expanded)) return false;
 
     if (autoCActive) sci::CancelAutoC(hwnd);
 
     LRESULT replaceStart = lineStart + static_cast<LRESULT>(wordStart);
     sci::ReplaceRangeAndSetCaret(hwnd, replaceStart, pos, expanded.text, expanded.caretOffset);
 
-    LogMsg(2, "Expanded snippet '%s' (typed '%s')", targetKeyword.c_str(), typedWord.c_str());
+    LogMsg(2, "Expanded snippet for '%s'", typedWord.c_str());
     return true;
 }
 

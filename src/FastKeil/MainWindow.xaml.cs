@@ -27,6 +27,7 @@ public partial class MainWindow : Window
     Button? activeHeader;
     ReleaseInfo? activeVersion;
     int detailRequest;
+    GridLength expandedDetailsHeight;
     public static readonly DependencyProperty ReadyProperty =
         DependencyProperty.Register(nameof(Ready), typeof(bool), typeof(MainWindow), new PropertyMetadata(false));
     public bool Ready { get => (bool)GetValue(ReadyProperty); private set => SetValue(ReadyProperty, value); }
@@ -55,6 +56,10 @@ public partial class MainWindow : Window
         this.service = service; this.original = original;
         if (initialRequest is { HasAction: true }) pendingRequests.Enqueue(initialRequest);
         InitializeComponent();
+        expandedDetailsHeight = DetailsRow.Height;
+        DetailsToggle.Checked += (_, _) => SetDetailsExpanded(true);
+        DetailsToggle.Unchecked += (_, _) => SetDetailsExpanded(false);
+        SetDetailsExpanded(DetailsToggle.IsChecked == true);
         UpdateSettingsIndicator();
         Jobs.ItemsSource = log;
         timer.Tick += (_, _) => Flush();
@@ -258,6 +263,20 @@ public partial class MainWindow : Window
             Packs.ScrollIntoView(child.Parent);
             e.Handled = true;
         }
+    }
+
+    void ContentAreaSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        // The package grid can exceed its slot when the task log opens. Use the parent's available height.
+        DetailsRow.MaxHeight = Math.Max(0, e.NewSize.Height - ListRow.MinHeight - DetailsSplitter.Height);
+    }
+
+    void SetDetailsExpanded(bool show)
+    {
+        if (!show) expandedDetailsHeight = DetailsRow.Height;
+        Sections.Visibility = DetailsSplitter.Visibility = VisibleIf(show);
+        DetailsRow.MinHeight = show ? 128 : 0;
+        DetailsRow.Height = show ? expandedDetailsHeight : GridLength.Auto;
     }
 
     async void Details()

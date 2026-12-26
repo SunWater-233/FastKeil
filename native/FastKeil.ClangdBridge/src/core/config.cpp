@@ -95,6 +95,25 @@ bool WriteWholeFileW(const std::wstring& path, std::string_view content) {
     return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 }
 
+// Seed the editable file once. The resource is never consulted for completion or expansion.
+void EnsureSnippetFile(HMODULE module, const std::wstring& dataDir) {
+    const auto path = dataDir + L"\\snippets.json";
+    if (FileExistsW(path)) return;
+    auto resource = FindResource(module, TEXT("FASTKEIL_SNIPPETS"), RT_RCDATA);
+    if (!resource) return;
+    const auto size = SizeofResource(module, resource);
+    const auto bytes = LockResource(LoadResource(module, resource));
+    if (!bytes || !size) return;
+
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    if (!WriteFile(file, bytes, size, &written, nullptr) || written != size) {
+        LogMsg(1, "Could not write snippets.json");
+    }
+    CloseHandle(file);
+}
+
 } // namespace
 
 void LogMsg(int level, const char* fmt, ...) {
@@ -182,6 +201,7 @@ void ConfigManager::Initialize(HMODULE selfModule) {
 
     LoadUvccIgnoreRules();
     EnsureArmccCompatHeader();
+    if (cfg_.snippetsEnabled) EnsureSnippetFile(selfModule, cfg_.dataDir);
 
     LogMsg(1, "FastKeil.ClangdBridge initialized: isUvClang=%d abiProfile='%s' clangd='%s' uv4Dir='%s'",
            cfg_.isUvClang ? 1 : 0,

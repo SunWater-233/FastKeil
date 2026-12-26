@@ -253,7 +253,7 @@
       <TextBlock x:Name="PackCount" Style="{StaticResource Counter}"/>
       <TextBlock x:Name="Scope" Margin="16,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{StaticResource Accent}"/>
      </DockPanel>
-     <Grid>
+     <Grid SizeChanged="ContentAreaSizeChanged">
      <DockPanel x:Name="DemoPanel" Visibility="Collapsed">
       <Border DockPanel.Dock="Top" Background="#F0F8F7" Padding="14,8" x:Name="BoardInfoBox">
        <TextBlock TextTrimming="CharacterEllipsis" x:Name="BoardInfo" Foreground="{StaticResource Accent}"/>
@@ -290,16 +290,39 @@
      </DockPanel>
      <Grid x:Name="PackagePanel">
       <Grid.RowDefinitions>
-       <RowDefinition Height="*" MinHeight="65"/>
-       <RowDefinition Height="5"/>
-       <RowDefinition Height="167" MinHeight="128"/>
+       <RowDefinition x:Name="ListRow" Height="*" MinHeight="65"/>
+       <RowDefinition Height="Auto"/>
+       <RowDefinition x:Name="DetailsRow" Height="167"/>
       </Grid.RowDefinitions>
-      <GridSplitter Grid.Row="1" HorizontalAlignment="Stretch" Background="#E6EDF3" ResizeDirection="Rows" ShowsPreview="True"/>
-      <Grid Grid.Row="2" Margin="14,10,14,12">
+      <GridSplitter x:Name="DetailsSplitter" Grid.Row="1" Height="5" HorizontalAlignment="Stretch" VerticalAlignment="Center"
+       Background="#E6EDF3" ResizeDirection="Rows" ResizeBehavior="PreviousAndNext" ShowsPreview="True"/>
+      <Border Grid.Row="2" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="14,6,14,8">
+      <Grid>
        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
        <DockPanel>
+        <ToggleButton x:Name="DetailsToggle" DockPanel.Dock="Right" IsChecked="True"
+         Width="24" Height="24" Margin="8,0,0,0" Cursor="Hand" Foreground="#333333"
+         AutomationProperties.Name="{Binding ToolTip,RelativeSource={RelativeSource Self}}">
+         <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+          <Grid Background="Transparent">
+           <Grid Width="16" Height="16">
+            <Ellipse x:Name="Ring" Stroke="{TemplateBinding Foreground}" StrokeThickness="1"/>
+            <Path x:Name="Chevron" Data="M5,9.5 L8,6.5 L11,9.5" Stroke="{TemplateBinding Foreground}"
+             StrokeThickness="1.7" StrokeLineJoin="Round"/>
+           </Grid>
+          </Grid>
+          <ControlTemplate.Triggers>
+           <Trigger Property="IsChecked" Value="False"><Setter Property="ToolTip" Value="展开软件包详情"/></Trigger>
+           <Trigger Property="IsChecked" Value="True">
+            <Setter Property="ToolTip" Value="收起软件包详情"/>
+            <Setter TargetName="Chevron" Property="Data" Value="M5,6.5 L8,9.5 L11,6.5"/>
+           </Trigger>
+           <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Ring" Property="Fill" Value="#DAF2ED"/></Trigger>
+          </ControlTemplate.Triggers>
+         </ControlTemplate></ToggleButton.Template>
+        </ToggleButton>
         <TextBlock x:Name="Selection" DockPanel.Dock="Right" Margin="12,0,0,0" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
-        <TextBlock x:Name="Detail" FontWeight="SemiBold" FontSize="14" TextTrimming="CharacterEllipsis"/>
+        <TextBlock x:Name="Detail" VerticalAlignment="Center" FontWeight="SemiBold" FontSize="14" TextTrimming="CharacterEllipsis"/>
        </DockPanel>
        <TabControl x:Name="Sections" Grid.Row="1" Margin="0,7,0,1" Background="Transparent" BorderBrush="{StaticResource Line}">
         <TabControl.Resources>
@@ -333,6 +356,7 @@
         <TextBlock Text="按索引版本处理" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
        </DockPanel>
       </Grid>
+      </Border>
       <DockPanel>
        <Border Background="#F1F5F9" DockPanel.Dock="Top" Height="33">
         <Grid Margin="6,0,17,0" TextElement.FontSize="12">

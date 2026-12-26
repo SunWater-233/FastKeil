@@ -30,6 +30,7 @@ add_library(FastKeil.ClangdBridge.Core STATIC
     src/core/syntax_service.cpp
     src/core/bridge_engine.cpp
     src/ui/scintilla_bridge.cpp
+    src/ui/snippets.cpp
     src/ui/editor_assist.cpp
 )
 
@@ -78,7 +79,9 @@ add_library(FastKeil.ClangdBridge SHARED
     FastKeil.ClangdBridge.def
 )
 
-target_include_directories(FastKeil.ClangdBridge PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+# Ship the editable JSON as a resource so a standalone DLL can seed the user's file.
+set_property(SOURCE src/version.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/snippets.json")
+target_include_directories(FastKeil.ClangdBridge PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(FastKeil.ClangdBridge PRIVATE keil_abi)
 
 include(CTest)

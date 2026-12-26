@@ -106,6 +106,7 @@ New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
 
 Copy-Item -LiteralPath $builtDll -Destination (Join-Path $stageRoot 'FastKeil.ClangdBridge.dll') -Force
 Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $stageRoot 'keil-manifest.json') -Force
+Copy-Item -LiteralPath (Join-Path $srcDir 'snippets.json') -Destination $stageRoot
 Copy-Item -LiteralPath $switchScript -Destination (Join-Path $stageRoot 'SwitchClangd.ps1') -Force
 Copy-Item -LiteralPath $installCmd -Destination (Join-Path $stageRoot 'InstallClangd.cmd') -Force
 Copy-Item -LiteralPath $restoreCmd -Destination (Join-Path $stageRoot 'RestoreClangd.cmd') -Force
@@ -150,6 +151,25 @@ snippets_enabled=1
 auto_retrigger_completion=1
 auto_function_parens=1
 extra_flags=
+
+自定义代码片段 (%LOCALAPPDATA%\FastKeil\snippets.json)
+----------------------------------------------------
+首次启用时自动创建完整默认配置，已有配置会保留。请编辑上方路径中的文件。
+安装包中的 snippets.json 是默认配置副本，可从中复制 if、for、while 等模板。
+使用 UTF-8 编辑，每个字符串对应一行。删除模板即可停用，保存后下次补全或按 Tab 时生效。
+下方是一条任务模板示例。添加时请保留需要的其他模板。
+{
+    "Task": {
+        "prefix": "task",
+        "body": [
+            "void `$0(void *arg) {",
+            "    run();",
+            "}"
+        ],
+        "description": "任务函数"
+    }
+}
+保存后在 C/C++ 代码行末输入 tas，选中 task 并按 Tab 展开，光标停在 `$0 处。
 "@
 
 [IO.File]::WriteAllText((Join-Path $stageRoot 'README.txt'), $readmeContent, [Text.UTF8Encoding]::new($false))

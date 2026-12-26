@@ -107,7 +107,7 @@ std::string ConvertBufferToUtf8(std::string_view raw, bool& wasAcp) {
     return AcpToUtf8(raw);
 }
 
-static std::string_view ExtractLine(std::string_view buf, uint32_t line0) {
+std::string_view ExtractLine(std::string_view buf, uint32_t line0) {
     size_t pos = 0;
     uint32_t cur = 0;
     while (cur < line0 && pos < buf.size()) {

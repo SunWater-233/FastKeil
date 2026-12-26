@@ -3,7 +3,7 @@
 面向 Windows 下 **Keil MDK / µVision** 的轻量级加速与开发体验增强套件，包含两个可单独或联合部署的无侵入替换组件（均自动备份原版文件，随时可一键还原）：
 
 1. **Pack Installer 替换（`FastKeil.exe`）**：替代 `UV4\PackInstaller.exe`，提供高并发索引同步与下载、网络代理与镜像回退、本地 `.pack` 拖放导入、开发板示例浏览与复制，以及与 µVision 的无缝联动。
-2. **Clangd Bridge（`FastKeil.ClangdBridge.dll`）**：替代 `UV4\UVAC.dll`（AC5）与 `ARM\ARMCLANG\bin\UvClang.dll`（AC6），接入 `clangd` 提供更准确快速的 C/C++ 代码补全与动态语法检查，同时通过安全转发原版索引模块保留跳转定义与 Source Browser，并内置函数自动补 `()`、Tab 代码片段展开等编辑器辅助功能。
+2. **Clangd Bridge（`FastKeil.ClangdBridge.dll`）**：替代 `UV4\UVAC.dll`（AC5）与 `ARM\ARMCLANG\bin\UvClang.dll`（AC6），接入 `clangd` 提供更准确快速的 C/C++ 代码补全与动态语法检查，同时通过安全转发原版索引模块保留跳转定义与 Source Browser。编辑器支持函数自动补 `()` 和[自定义 Snippet](#自定义-snippet)，可在补全列表中选中模板并按 Tab 展开。
 
 ---
 
@@ -114,7 +114,88 @@
 - **编辑器增强**：
   - 函数补全自动追加 `()` 并将光标移入括号内；
   - 退格或连续编辑时自动重触发补全列表；
-  - 支持 C/C++ 控制流 Tab 代码片段展开（`if` / `for` / `while` / `switch` 等），并可在 `%LOCALAPPDATA%\FastKeil\snippets.ini` 中按 `trigger=template`（支持 `\n`、`\t`、`\\` 及 `|` 光标占位符）自定义模板。
+  - C/C++ 代码片段由 JSON 配置，输入前缀后可在补全列表中选中模板并按 Tab 展开。
+
+### 自定义 Snippet
+
+在 Keil 的 C/C++ 编辑器中，把光标放在代码行末，输入 `for`，从补全列表中选中 `fori`，按 **Tab** 展开循环。也可以直接输入完整触发词 `fori` 再按 **Tab**。光标会停在 `i < ` 后，填入循环上限即可。
+
+#### 默认模板
+
+首次启用 Clangd Bridge 时，如果 **`%LOCALAPPDATA%\FastKeil\snippets.json`** 不存在，FastKeil 会创建包含以下 13 个模板的文件。所有模板都能在这个文件里修改、重命名或删除。**保存后，下次补全或按 Tab 时生效，无需重启 Keil 或重新编译。**
+
+| 触发词 | 展开内容 |
+| --- | --- |
+| `if`、`ife` | `if` 条件分支、带 `else` 的完整分支 |
+| `else`、`elif` | `else`、`else if` 分支 |
+| `for`、`fori` | 普通 `for` 循环、使用索引 `i` 的循环 |
+| `while`、`do` | `while` 循环、`do … while` 循环 |
+| `switch` | 带 `case` 和 `default` 的分支 |
+| `struct`、`enum` | `typedef struct`、`typedef enum` 类型定义 |
+| `doxyd` | 自动填写文件名、作者和日期的文件头注释 |
+| `cmix` | 带头文件保护宏和 `extern "C"` 的 C/C++ 混合编译头文件 |
+
+#### 修改或添加模板
+
+按 **Win + R**，输入 `%LOCALAPPDATA%\FastKeil`，打开其中的 `snippets.json`。用 UTF-8 保存。每个模板的 `body` 数组按代码逐行书写，直接用空格缩进，用 `""` 留空行。
+
+例如，把默认 `if` 的左花括号移到下一行，再添加一个 FreeRTOS 任务模板。下面只展示这两项，编辑时请保留其他需要的模板，并用逗号分隔各项。
+
+```json
+{
+    "if": {
+        "prefix": "if",
+        "indentSize": 4,
+        "body": [
+            "if ($0)",
+            "{",
+            "    ",
+            "}"
+        ],
+        "description": "左花括号另起一行"
+    },
+    "FreeRTOS Task": {
+        "prefix": ["task", "rtask"],
+        "body": [
+            "void $0(void *arg) {",
+            "    while (1) {",
+            "        vTaskDelay(1);",
+            "    }",
+            "}"
+        ],
+        "description": "创建 FreeRTOS 任务"
+    }
+}
+```
+
+保存后输入 `tas`，选中 `task` 并按 **Tab**，光标会停在 `void ` 后的函数名位置。输入 `rtask` 也能展开同一模板。
+
+| 字段或标记 | 用法 |
+| --- | --- |
+| `prefix` | 必填。一个触发词或一组别名，可用英文字母、数字和下划线，区分大小写。重复定义时最后一项生效。 |
+| `body` | 必填。多行用字符串数组，单行也可直接写一个字符串。新行沿用当前行的缩进和文件的换行格式。 |
+| `indentSize` | 可选。设为 `4` 时，行首每 4 个空格对应 Keil 中的一级缩进。省略时保留原有空格。 |
+| `description` | 可选。用于在配置文件里说明模板用途。补全列表显示触发词。 |
+| `$0` | 指定展开后的光标位置。省略时，光标停在片段末尾。 |
+
+#### 文件头变量
+
+变量在展开时替换。例如，在 `my_hal.h` 中输入 `cmix` 并按 **Tab**，模板里的 `${TM_FILENAME_BASE:/upcase}_H` 会变成 `MY_HAL_H`。
+
+| 变量 | 取值 |
+| --- | --- |
+| `${TM_FILENAME}` | 当前编辑器标题中的文件名，如 `my_hal.h` |
+| `${TM_FILENAME_BASE}` | 去掉扩展名的文件名，如 `my_hal` |
+| `${TM_FILENAME_BASE:/upcase}` | 转为大写的文件名主体，如 `MY_HAL` |
+| `${CURRENT_YEAR}`、`${CURRENT_MONTH}`、`${CURRENT_DATE}` | 本地年、月、日，月和日补齐两位 |
+| `${USER}` | 当前 Windows 登录名 |
+
+#### 停用、恢复与排查
+
+- **停用单个模板**可删除对应的 JSON 条目。删除 `if` 后，clangd 仍可提示语言关键字 `if`，按 Tab 不再展开该代码块。保存 `{}` 可清空所有模板。
+- **恢复默认模板**可从安装包中的 `snippets.json` 或[仓库默认配置](native/FastKeil.ClangdBridge/snippets.json)复制需要的条目。升级时已有配置会保留。要全部重置，请关闭 Keil，将用户目录中的文件改名备份，再打开 Keil。
+- **修改没有生效时**，检查 JSON 语法和文件大小（上限 1 MiB）。双引号和反斜杠需要按 JSON 规则转义。加载失败时，FastKeil 会保留上次有效的模板，并将错误记入下方日志。
+- **关闭片段功能**可在 `clangd-bridge.ini` 中设置 `snippets_enabled=0`，然后重启 Keil。此开关同时关闭片段候选和 Tab 展开。
 
 ### 配置文件与日志
 
@@ -176,6 +257,7 @@ FastKeil/
 ├── native/
 │   └── FastKeil.ClangdBridge/        # Win32 x86 Clangd Bridge DLL
 │       ├── keil-manifest.json        # 已验证 Keil 二进制 SHA-256 与 ABI 清单
+│       ├── snippets.json             # 首次启用时写入用户目录的默认代码片段
 │       ├── src/core/                 # clangd LSP 客户端、补全与语法检查引擎、配置与 CDB 生成
 │       ├── src/ui/                   # Scintilla 辅助、Tab 代码片段、函数括号补全与重触发
 │       ├── src/abi/                  # Keil 版本检测、ABI 适配层与原版索引模块转发

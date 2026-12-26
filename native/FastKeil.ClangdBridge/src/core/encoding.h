@@ -18,6 +18,7 @@ bool IsValidUtf8(std::string_view bytes);
 // Convert an editor buffer (UTF-8 or CP_ACP/GBK) to UTF-8 for clangd (strips UTF-8 BOM if present).
 // Sets wasAcp = true if the input was not valid UTF-8 and was converted from CP_ACP.
 std::string ConvertBufferToUtf8(std::string_view raw, bool& wasAcp);
+std::string_view ExtractLine(std::string_view buf, uint32_t line0);
 
 // Map Keil 1-based (line, byte-col) in rawBuf to LSP 0-based (line, UTF-8 or UTF-16 offset).
 struct LspPos {

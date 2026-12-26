@@ -16,9 +16,10 @@ std::string FormatCompletionItem(const JsonValue& item);
 // True if any item in LSP completion array includes a '.' -> '->' additionalTextEdit fixit.
 bool DetectPointerArrowFixit(const JsonValue& itemsArr);
 
-// Extract, format, sort, and deduplicate all completion labels from an LSP completion result.
+// Merge snippet triggers and LSP items, keeping the original icon on a name collision.
 std::vector<std::string> BuildSortedCompletionItems(const JsonValue& lspResult,
-                                                    const JsonValue** outItemsArr = nullptr);
+                                                    const JsonValue** outItemsArr = nullptr,
+                                                    std::unordered_set<std::string> snippets = {});
 
 // Extract bare identifier names of callable completion items (functions, methods, constructors,
 // and function-like macros) from an LSP completion result.
@@ -28,10 +29,11 @@ std::unordered_set<std::string> ExtractCallableCompletionSymbols(const JsonValue
 std::string JoinCompletionItems(const std::vector<std::string>& items, char separator);
 
 // Filter sorted items for direct Scintilla auto-retrigger popup.
-// Returns true if popup should be shown; false if empty or only a single exact match.
+// A single exact snippet still has a Tab expansion to offer.
 bool FilterDirectPopupItems(const std::vector<std::string>& sortedItems,
                             std::string_view typedPrefix,
-                            std::vector<std::string>& outFiltered);
+                            std::vector<std::string>& outFiltered,
+                            bool exactSnippet = false);
 
 // Resolve the 1-based byte column to query clangd for actionKind == 1/2/3.
 // Handles: injected prefix on truncated buffers, full buffers with Tab-indented lines

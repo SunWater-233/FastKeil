@@ -143,6 +143,7 @@ New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
 Copy-Item -LiteralPath $builtExe -Destination (Join-Path $stageRoot 'FastKeil.exe') -Force
 Copy-Item -LiteralPath $builtDll -Destination (Join-Path $stageRoot 'FastKeil.ClangdBridge.dll') -Force
 Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $stageRoot 'keil-manifest.json') -Force
+Copy-Item -LiteralPath (Join-Path $nativeSrcDir 'snippets.json') -Destination $stageRoot
 Copy-Item -LiteralPath $installScript -Destination (Join-Path $stageRoot 'InstallFastKeil.ps1') -Force
 Copy-Item -LiteralPath $installCmd -Destination (Join-Path $stageRoot 'Install.cmd') -Force
 Copy-Item -LiteralPath $restoreCmd -Destination (Join-Path $stageRoot 'Restore.cmd') -Force
@@ -210,6 +211,7 @@ $supportedClangdVersions
 - 打开 Keil 后请确认 Edit -> Configuration -> Text Completion 已启用代码补全与动态语法检查。
 - Clangd 日志：%LOCALAPPDATA%\FastKeil\clangd-bridge.log
 - Clangd 配置：%LOCALAPPDATA%\FastKeil\clangd-bridge.ini
+- 代码片段：首次启用时自动创建 %LOCALAPPDATA%\FastKeil\snippets.json，已有配置会保留。所有模板都可以在该文件中修改或删除。安装包附带完整默认配置，方便按需复制。保存后在 C/C++ 代码行末输入前缀，从补全列表选中后按 Tab 展开。
 "@
 
 [IO.File]::WriteAllText((Join-Path $stageRoot 'README.txt'), $readmeContent, [Text.UTF8Encoding]::new($false))

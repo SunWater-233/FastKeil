@@ -72,6 +72,7 @@ private:
         bool injectedPrefix = false;
         bool columnAtCaret = false;
         bool isDirectPopup = false;
+        bool allowSnippets = false;
         HWND targetHwnd = nullptr;
         LRESULT expectedPos = 0;
         LRESULT document = 0;

@@ -203,6 +203,14 @@ const char* BridgeEngine::ScheduleCodeCompletion(const char* filePathAcp, const 
     if (focusIsSci && (task->actionKind == 1 || task->actionKind == 2)) {
         task->typedPrefix = sci::ReadTypedIdentifierAtCaret(focus);
     }
+    // Query Scintilla styles on the UI thread only. Member/signature requests never need snippets.
+    if (task->actionKind >= 1 && task->actionKind <= 3 &&
+        std::string_view(".>:\x05").find(task->triggerChar) == std::string_view::npos) {
+        const auto pos = focusIsSci ? sci::GetCurrentPos(focus) : 0;
+        task->allowSnippets = !focusIsSci || (pos > 0 && sci::IsCppEditor(focus) &&
+            !sci::IsReadOnly(focus) && !sci::HasSelection(focus) &&
+            !sci::IsForbiddenCppStyle(sci::GetStyleAt(focus, pos - 1)));
+    }
 
     task->unsaved = adapter->UnpackUnsavedFiles(rawUnsavedVec);
 
@@ -360,6 +368,7 @@ void BridgeEngine::ScheduleDirectScintillaCompletion(DirectCompletionRequest&& r
         task->cancel = tu->completion.get_token();
     }
     task->isDirectPopup = true;
+    task->allowSnippets = true; // OnRetriggerTimer already checked the editor and lexer style.
     task->columnAtCaret = true;
     task->targetHwnd = req.hwnd;
     task->expectedPos = req.caretPos;
@@ -576,9 +585,15 @@ void BridgeEngine::RunCompletionTask(CompletionTask& task) {
     if (task.actionKind == 1 || task.actionKind == 2 || task.actionKind == 3) {
         JsonValue res;
         bool ok = client_.RequestCompletion(task.uri, pos.line, pos.character, task.triggerChar, 5000, res, task.cancel);
+        if (task.cancel.stop_requested() || stopWorkers_) return;
 
         const JsonValue* itemsArr = nullptr;
-        auto sortedItems = ok ? BuildSortedCompletionItems(res, &itemsArr) : std::vector<std::string>{};
+        std::unordered_set<std::string> snippets;
+        if (task.allowSnippets && task.line && queryCol) {
+            snippets = EditorAssist::Instance().SnippetCandidates(ExtractLine(rawBuf, task.line - 1), queryCol - 1);
+        }
+        const bool exactSnippet = snippets.contains(task.typedPrefix);
+        auto sortedItems = BuildSortedCompletionItems(res, &itemsArr, std::move(snippets));
         auto callableSymbols = ok ? ExtractCallableCompletionSymbols(res) : std::unordered_set<std::string>{};
 
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -588,7 +603,7 @@ void BridgeEngine::RunCompletionTask(CompletionTask& task) {
         if (task.cancel.stop_requested() || stopWorkers_) return;
         if (task.isDirectPopup) {
             std::vector<std::string> filtered;
-            bool show = FilterDirectPopupItems(sortedItems, task.typedPrefix, filtered);
+            bool show = FilterDirectPopupItems(sortedItems, task.typedPrefix, filtered, exactSnippet);
             LogMsg(2, "DirectRetrigger prefix='%s' (%s:%u:%u) -> %zu/%zu items in %lld ms",
                    task.typedPrefix.c_str(), WideToUtf8(task.args.filePathW).c_str(),
                    task.line, queryCol, filtered.size(), sortedItems.size(), static_cast<long long>(ms));
@@ -606,7 +621,7 @@ void BridgeEngine::RunCompletionTask(CompletionTask& task) {
         }
 
         CompletionOutcome outcome;
-        outcome.ok = ok;
+        outcome.ok = ok || !sortedItems.empty();
         outcome.completionList = JoinCompletionItems(sortedItems, task.listSeparator);
         if (task.triggerChar == 0x05 && itemsArr) {
             if (DetectPointerArrowFixit(*itemsArr)) {

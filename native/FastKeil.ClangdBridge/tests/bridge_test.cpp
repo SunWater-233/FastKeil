@@ -15,6 +15,8 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -94,6 +96,15 @@ static void WriteFileBytesW(const std::wstring& path, std::string_view bytes) {
 int main() {
     SetConsoleOutputCP(CP_UTF8);
 
+    // The hook tests edit and delete snippets.json. Isolate even a direct run outside CTest.
+    wchar_t tmpBase[MAX_PATH]{};
+    DWORD tmpLen = GetTempPathW(MAX_PATH, tmpBase);
+    if (!tmpLen || tmpLen >= MAX_PATH) return 1;
+    const std::wstring testAppData = std::wstring(tmpBase) + L"FastKeil_BridgeTest";
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", testAppData.c_str())) return 1;
+    const std::wstring snippetsPath = testAppData + L"\\FastKeil\\snippets.json";
+    DeleteFileW(snippetsPath.c_str());
+
     // Enable verbose logging during test
     HMODULE dll = LoadLibraryW(L"FastKeil.ClangdBridge.dll");
     if (!dll) {
@@ -128,8 +139,6 @@ int main() {
     std::printf("[PASS] InitDll & FuncAvail\n");
 
     // Create a temporary workspace with CHINESE folder names!
-    wchar_t tmpBase[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, tmpBase);
     std::wstring rootW = std::wstring(tmpBase) + L"FastKeil_中文路径测试";
     std::wstring incDirW = rootW + L"\\中文头文件目录";
     std::wstring srcDirW = rootW + L"\\工程源码";
@@ -307,24 +316,39 @@ int main() {
     }
     std::printf("[PASS] Dynamic syntax checking (CheckSyntax)!\n");
 
-    // --- TEST 5: C/C++ Snippet Expansion ---
+    // --- TEST 5: Exercise the actual snippets.json seeded by the deployed DLL. ---
+    std::string defaultJson;
     {
+        std::ifstream input(snippetsPath.c_str(), std::ios::binary);
+        defaultJson.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        fk::SnippetTemplates defaults;
+        if (!fk::ParseSnippetsJson(defaultJson, defaults)) {
+            std::printf("FAIL: missing or invalid default snippets.json\n");
+            return 1;
+        }
         fk::ExpandedSnippet s;
-        if (!fk::ExpandCppSnippet("if", "    ", "  ", "\r\n", s) ||
+        for (const char* key : {"if", "ife", "else", "elif", "while", "for", "fori", "do",
+                                "switch", "struct", "enum", "doxyd", "cmix"}) {
+            if (!fk::ExpandCppSnippet(key, "", "    ", "\n", s, defaults, "example.h") || s.text.empty()) {
+                std::printf("FAIL: missing default snippet '%s'\n", key);
+                return 1;
+            }
+        }
+        if (!fk::ExpandCppSnippet("if", "    ", "  ", "\r\n", s, defaults) ||
             s.text != "if () {\r\n      \r\n    }" || s.caretOffset != 4) {
             std::printf("FAIL: 'if' snippet mismatch: '%s' caret=%zu\n", s.text.c_str(), s.caretOffset);
             return 1;
         }
-        if (!fk::ExpandCppSnippet("switch", "\t", "\t", "\n", s) ||
+        if (!fk::ExpandCppSnippet("switch", "\t", "\t", "\n", s, defaults) ||
             s.text.find("switch () {\n\t\tcase :") == std::string::npos || s.caretOffset != 8) {
             std::printf("FAIL: 'switch' snippet mismatch\n");
             return 1;
         }
-        if (!fk::ExpandCppSnippet("while", "  ", "  ", "\r\n", s) || s.caretOffset != 7) {
+        if (!fk::ExpandCppSnippet("while", "  ", "  ", "\r\n", s, defaults) || s.caretOffset != 7) {
             std::printf("FAIL: 'while' snippet mismatch\n");
             return 1;
         }
-        if (fk::ExpandCppSnippet("not_a_snippet", "", "    ", "\n", s)) {
+        if (fk::ExpandCppSnippet("not_a_snippet", "", "    ", "\n", s, defaults)) {
             std::printf("FAIL: unexpected snippet match\n");
             return 1;
         }
@@ -406,7 +430,7 @@ int main() {
         std::printf("[PASS] Tab-indented prefix completion (visual caretCol > byte len)!\n");
     }
 
-    // --- TEST 8: UTF-8 BOM, UTF-16 fallback position mapping, custom snippets.ini, mini_json ---
+    // --- TEST 8: UTF-8 BOM, UTF-16 fallback position mapping, custom snippets.json, mini_json ---
     {
         // UTF-8 BOM stripping and line-1 position roundtrip
         std::string bomBuf = "\xEF\xBB\xBF/* 中文 */ int x = 1;\n";
@@ -430,12 +454,31 @@ int main() {
             return 1;
         }
 
-        // Custom snippets.ini parsing & expansion
-        auto custom = fk::ParseCustomSnippetsIni("task = void |(void *arg) {\\n\\twhile (1) {\\n\\t\\tvTaskDelay(1);\\n\\t}\\n}\n");
+        // JSON strings are decoded once. Preserve visual indentation and C/C++ operators.
+        fk::SnippetTemplates custom;
         fk::ExpandedSnippet es;
-        if (!fk::ExpandCppSnippet("task", "  ", "  ", "\n", es, &custom) ||
-            es.caretOffset != 5 || es.text.find("vTaskDelay(1);") == std::string::npos) {
-            std::printf("FAIL: Custom snippets.ini expansion failed\n");
+        if (!fk::ParseSnippetsJson("\xEF\xBB\xBF" R"json({
+            "Set Bit": {"prefix":["set_bit","setbit"],"body":["REG |= (1U << $0);"]},
+            "Old If": {"prefix":"if","body":"old"},
+            "If": {"prefix":"if","body":["if (a || b) {","    $0","","}"]},
+            "Log": {"prefix":"log","body":["printf(\"状态=%d\\n\", x);"],"description":"日志"},
+            "Guard": {"prefix":"guard","body":["// ${TM_FILENAME}","#ifndef ${TM_FILENAME_BASE:/upcase}_H","$0"]}
+        })json", custom) || custom.size() != 5 || custom.at("setbit") != custom.at("set_bit") ||
+            !fk::ExpandCppSnippet("set_bit", "", "", "\n", es, custom) ||
+            es.text != "REG |= (1U << );" || es.caretOffset != es.text.find(')') ||
+            !fk::ExpandCppSnippet("if", "  ", "\t", "\r\n", es, custom) ||
+            es.text != "if (a || b) {\r\n      \r\n  \r\n  }" || es.caretOffset != es.text.find("\r\n") + 8 ||
+            !fk::ExpandCppSnippet("log", "", "", "\n", es, custom) ||
+            es.text != "printf(\"状态=%d\\n\", x);" || es.caretOffset != es.text.size() ||
+            !fk::ExpandCppSnippet("guard", "", "    ", "\n", es, custom, "my_hal.h") ||
+            es.text != "// my_hal.h\n#ifndef MY_HAL_H\n" || es.caretOffset != es.text.size()) {
+            std::printf("FAIL: snippets.json body lines, aliases, variables, overrides or caret placement\n");
+            return 1;
+        }
+        if (fk::ParseSnippetsJson(R"({"Bad":{"prefix":"bad","body":[1]}})", custom) ||
+            fk::ParseSnippetsJson(R"({"Bad":{"prefix":"a b","body":"invalid"}})", custom) ||
+            !custom.contains("guard") || !fk::ParseSnippetsJson("{}", custom) || !custom.empty()) {
+            std::printf("FAIL: malformed snippets.json should preserve the previous snapshot, {} should clear it\n");
             return 1;
         }
 
@@ -449,6 +492,12 @@ int main() {
         }
 
         // Direct popup filtering (suppress exact single match, keep multi-match)
+        if (!fk::JsonValue::Parse(R"([{"label":"for"},{"label":"foo","kind":3}])", parsed) ||
+            fk::JoinCompletionItems(fk::BuildSortedCompletionItems(parsed, nullptr, {"for", "fori", "foo"}), ';')
+                != "foo?1;for;fori") {
+            std::printf("FAIL: snippet candidates should preserve icons, order and unique names\n");
+            return 1;
+        }
         std::vector<std::string> items = { "HAL_GPIO_Init?1", "HAL_GPIO_WritePin?1", "GPIO_TypeDef?0" };
         std::vector<std::string> filt;
         if (!fk::FilterDirectPopupItems(items, "HAL_GPIO_", filt) || filt.size() != 2) {
@@ -459,8 +508,12 @@ int main() {
             std::printf("FAIL: FilterDirectPopupItems should suppress exact single match\n");
             return 1;
         }
+        if (!fk::FilterDirectPopupItems({"task"}, "task", filt, true) || filt.size() != 1) {
+            std::printf("FAIL: exact snippet still needs a Tab expansion\n");
+            return 1;
+        }
 
-        std::printf("[PASS] UTF-8 BOM, UTF-16 fallback, custom snippets.ini, mini_json, and direct filter!\n");
+        std::printf("[PASS] UTF-8 BOM, UTF-16 fallback, custom snippets.json, mini_json, and direct filter!\n");
     }
 
     // --- TEST 9: Multi-version Keil ABI detection & adapter safety ---
@@ -638,6 +691,7 @@ int main() {
                     ++st->popups;
                     st->popupList = reinterpret_cast<const char*>(lParam);
                     return 0;
+                case 2101: st->active = false; return 0; // SCI_AUTOCCANCEL
                 case 2102: return st->active;   // SCI_AUTOCACTIVE
                 case 2610:                      // SCI_AUTOCGETCURRENTTEXT
                     if (lParam) std::memcpy(reinterpret_cast<char*>(lParam), st->selected.c_str(), st->selected.size() + 1);
@@ -699,6 +753,14 @@ int main() {
         g_mockSci = &st;
 
         fk::EditorAssist::Instance().InstallOnCurrentThread();
+        auto& snippets = fk::EditorAssist::Instance();
+        if (!snippets.SnippetCandidates("gpio->for", 9).empty() ||
+            !snippets.SnippetCandidates("#define for", 11).empty() ||
+            !snippets.SnippetCandidates("  for(x)", 5).empty() ||
+            !snippets.SnippetCandidates("  for", 5).contains("fori")) {
+            std::printf("FAIL: snippet candidate context filter\n");
+            return 1;
+        }
         fk::EditorAssist::Instance().UpdateCallableCompletions(sciHwnd, { "HAL_GPIO_WritePin" });
 
         auto pumpMessages = []() {
@@ -786,6 +848,71 @@ int main() {
         // Leave the DLL's own hook in charge of the retrigger timer.
         assist.Uninstall();
 
+        // Drive the DLL's Tab hook after changing the file, without restarting the bridge.
+        auto pressTab = [&](const char* text) {
+            st.buf = text;
+            st.caretPos = static_cast<LRESULT>(st.buf.size());
+            PostMessageA(sciHwnd, WM_KEYDOWN, VK_TAB, 1);
+            pumpMessages();
+        };
+        if (GetFileAttributesW(snippetsPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            std::printf("FAIL: missing starter snippets.json\n");
+            return 1;
+        }
+        SetWindowTextW(parentHwnd, L"D:\\src\\my_hal.h *");
+        pressTab("cmix");
+        if (!st.buf.starts_with("#ifndef MY_HAL_H\r\n#define MY_HAL_H\r\n\r\n") ||
+            st.buf.find("extern \"C\" {") == std::string::npos || st.buf.find("$0") != std::string::npos) {
+            std::printf("FAIL: starter header snippet expansion: '%s'\n", st.buf.c_str());
+            return 1;
+        }
+        pressTab("doxyd");
+        if (st.buf.find("@file    my_hal.h") == std::string::npos || st.buf.find("${") != std::string::npos ||
+            st.buf.find("@brief   \r\n") + 9 != static_cast<size_t>(st.caretPos)) {
+            std::printf("FAIL: starter file snippet variables: '%s'\n", st.buf.c_str());
+            return 1;
+        }
+        SetWindowTextW(parentHwnd, L"");
+        WriteFileBytesW(snippetsPath, R"({"Task":{"prefix":"task","body":["run($0);"]}})");
+        st.active = true;
+        st.selected = "taskYIELD";
+        pressTab("  task");
+        if (st.buf != "  run();" || st.caretPos != 6 || st.active) {
+            std::printf("FAIL: exact custom trigger lost to the completion list\n");
+            return 1;
+        }
+        WriteFileBytesW(snippetsPath, R"({"Task":)");
+        pressTab("task");
+        if (st.buf != "run();") {
+            std::printf("FAIL: incomplete JSON invalidated working templates\n");
+            return 1;
+        }
+        WriteFileBytesW(snippetsPath, R"({"If":{"prefix":"if","body":["if (ready) {","    $0","}"]}})");
+        pressTab("  if");
+        if (st.buf != "  if (ready) {\r\n      \r\n  }" || st.caretPos != 22) {
+            std::printf("FAIL: snippet override reload, buf='%s' caret=%ld\n", st.buf.c_str(), st.caretPos);
+            return 1;
+        }
+        WriteFileBytesW(snippetsPath, "{}");
+        pressTab("if");
+        if (st.buf != "if" || !snippets.SnippetCandidates("for", 3).empty()) {
+            std::printf("FAIL: a removed snippet still expands or appears in candidates\n");
+            return 1;
+        }
+        WriteFileBytesW(snippetsPath, defaultJson);
+        pressTab("if");
+        if (st.buf != "if () {\r\n    \r\n}" || st.caretPos != 4) {
+            std::printf("FAIL: restoring snippets.json did not restore the default template\n");
+            return 1;
+        }
+        if (!DeleteFileW(snippetsPath.c_str())) return 1;
+        pressTab("while");
+        if (st.buf != "while") {
+            std::printf("FAIL: missing snippets.json must not fall back to hardcoded templates\n");
+            return 1;
+        }
+        std::printf("[PASS] Tab hook reloads snippets.json, prioritizes exact triggers and restores defaults\n");
+
         // The focused buffer has an unsaved function and a newer prefix than UV4's snapshot.
         st.buf = "static _Bool Sewrvo_SpinTo(float rad) { return rad > 0; } void run(void) {\t\tSew";
         st.caretPos = static_cast<LRESULT>(st.buf.size());
@@ -809,10 +936,10 @@ int main() {
 
         // An unrelated open list must not suppress a fresh query. Keep a matching selection.
         st.active = true;
-        auto typeW = [&](DWORD timeoutMs) {
+        auto typeChar = [&](WPARAM ch, DWORD timeoutMs) {
             const int before = st.popups;
             const auto deadline = GetTickCount64() + timeoutMs;
-            PostMessageA(sciHwnd, WM_CHAR, 'w', 0);
+            PostMessageA(sciHwnd, WM_CHAR, ch, 0);
             do {
                 pumpMessages();
                 if (st.popups != before) return true;
@@ -821,16 +948,37 @@ int main() {
             return false;
         };
         st.selected = "SERVO_MAX_DUTY";
-        if (!typeW(3000) || st.popupList != "Sewrvo_SpinTo?1") {
+        if (!typeChar('w', 3000) || st.popupList != "Sewrvo_SpinTo?1") {
             std::printf("FAIL: stale completion list blocked the new prefix\n");
             return 1;
         }
         st.selected = "Sewrvo_SpinTo";
-        if (typeW(300)) {
+        if (typeChar('w', 300)) {
             std::printf("FAIL: matching selection needlessly retriggered\n");
             return 1;
         }
         std::printf("[PASS] Live AC5 function completion and stale popup refresh\n");
+
+        WriteFileBytesW(snippetsPath, R"({
+            "Init":{"prefix":"ztask_init","body":["init($0);"]},
+            "Other":{"prefix":"other_task","body":"skip();"}
+        })");
+        st.active = false;
+        st.buf = "  zt";
+        st.caretPos = 4;
+        if (!typeChar('t', 3000) || (" " + st.popupList + " ").find(" ztask_init ") == std::string::npos ||
+            st.popupList.find("other_task") != std::string::npos) {
+            std::printf("FAIL: direct short-prefix snippet popup: '%s'\n", st.popupList.c_str());
+            return 1;
+        }
+        st.active = true;
+        st.selected = "ztask_init";
+        pressTab("  zt");
+        if (st.buf != "  init();" || st.caretPos != 7 || st.active) {
+            std::printf("FAIL: Tab did not expand the selected snippet\n");
+            return 1;
+        }
+        std::printf("[PASS] Short prefix -> direct snippet popup -> Tab expansion\n");
 
         g_mockSci = nullptr;
         DestroyWindow(sciHwnd);
@@ -883,13 +1031,21 @@ int main() {
             return true;
         };
 
-        if (!queryKeyword("swi", "switch") ||
+        if (!queryKeyword("zta", "ztask_init") || g_lastCompletion.find("other_task") != std::string::npos ||
+            !queryKeyword("for", "for") || g_lastCompletion.find("fori") != std::string::npos) {
+            std::printf("FAIL: removed fori template survived a configuration change\n");
+            return 1;
+        }
+        WriteFileBytesW(snippetsPath, defaultJson);
+        if (!queryKeyword("for", "fori") || g_lastCompletion.find("ztask_init") != std::string::npos ||
+            !queryKeyword("swi", "switch") ||
             !queryKeyword("whi", "while") ||
             !queryKeyword("for", "for") ||
             !queryKeyword("if", "if")) {
             return 1;
         }
-        std::printf("[PASS] C control-flow keywords (switch/while/for/if) included in clangd completion!\n");
+        if (!DeleteFileW(snippetsPath.c_str())) return 1;
+        std::printf("[PASS] User and default JSON snippets included in Keil completion results\n");
     }
 
     // --- TEST 13: project change must replace clangd's command-line CDB ---

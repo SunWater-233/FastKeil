@@ -1,5 +1,7 @@
 #pragma once
 
+#include "snippets.h"
+
 #include <windows.h>
 #include <cstdint>
 #include <functional>
@@ -11,11 +13,6 @@
 #include <unordered_set>
 
 namespace fk {
-
-struct ExpandedSnippet {
-    std::string text;
-    size_t caretOffset = 0; // byte offset inside `text` where cursor should be placed
-};
 
 struct DirectCompletionRequest {
     HWND hwnd = nullptr;
@@ -30,18 +27,6 @@ struct DirectCompletionRequest {
 
 using DirectCompletionHandler = std::function<void(DirectCompletionRequest&&)>;
 using HasActiveTuCheck = std::function<bool()>;
-
-// Pure helper for unit testing and runtime formatting.
-// Supports built-in C/C++ snippets plus optional user overrides loaded from snippets.ini.
-bool ExpandCppSnippet(std::string_view keyword,
-                      std::string_view baseIndent,
-                      std::string_view unitIndent,
-                      std::string_view eol,
-                      ExpandedSnippet& out,
-                      const std::map<std::string, std::string>* customTemplates = nullptr);
-
-// Parse a snippets.ini file (lines of "trigger=template" with \n, \t, \\ escapes and '|' caret).
-std::map<std::string, std::string> ParseCustomSnippetsIni(std::string_view iniContent);
 
 // Pure helper: determine whether "()" should be appended immediately after `completedSymbol`
 // ending at byte offset `caretCol` within `lineText`.
@@ -60,6 +45,9 @@ public:
     void Uninstall();
     void DetachOnExit();
 
+    // Called by the completion worker and the UI's short-prefix retrigger timer.
+    std::unordered_set<std::string> SnippetCandidates(std::string_view line, size_t caretCol);
+
     // Thread-safe: called from completion worker to open Scintilla AutoC popup on the UI thread.
     void PostDirectPopup(HWND hwnd, LRESULT document, LRESULT expectedPos, std::string prefix, std::string list,
                          std::stop_token cancel);
@@ -74,7 +62,6 @@ private:
     static LRESULT CALLBACK CallWndRetProc(int code, WPARAM wParam, LPARAM lParam);
     static VOID CALLBACK RetriggerTimerProc(HWND hwnd, UINT msg, UINT_PTR idEvent, DWORD dwTime);
 
-    void LoadCustomSnippets();
     bool TryHandleTabOnScintilla(HWND hwnd);
     void ArmRetriggerTimer(HWND hwnd, bool fromDelete);
     void CancelRetriggerTimer();
@@ -97,7 +84,7 @@ private:
 
     HasActiveTuCheck hasTuCheck_;
     DirectCompletionHandler directHandler_;
-    std::map<std::string, std::string> customSnippets_;
+    SnippetStore snippets_;
 
     struct PendingPopup {
         HWND hwnd = nullptr;

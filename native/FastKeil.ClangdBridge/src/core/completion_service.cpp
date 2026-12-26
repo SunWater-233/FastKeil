@@ -99,22 +99,24 @@ bool DetectPointerArrowFixit(const JsonValue& itemsArr) {
 }
 
 std::vector<std::string> BuildSortedCompletionItems(const JsonValue& lspResult,
-                                                    const JsonValue** outItemsArr) {
+                                                    const JsonValue** outItemsArr,
+                                                    std::unordered_set<std::string> snippets) {
     const JsonValue* itemsArr = nullptr;
     if (lspResult.IsArray()) itemsArr = &lspResult;
     else if (lspResult.IsObject()) itemsArr = lspResult.Get("items");
     if (outItemsArr) *outItemsArr = itemsArr;
 
     std::vector<std::string> sortedItems;
-    if (!itemsArr || !itemsArr->IsArray()) return sortedItems;
-
-    sortedItems.reserve(itemsArr->arrVal.size());
-    for (const auto& it : itemsArr->arrVal) {
-        std::string formatted = FormatCompletionItem(it);
-        if (!formatted.empty()) {
+    if (itemsArr && itemsArr->IsArray()) {
+        sortedItems.reserve(itemsArr->arrVal.size() + snippets.size());
+        for (const auto& it : itemsArr->arrVal) {
+            std::string formatted = FormatCompletionItem(it);
+            if (formatted.empty()) continue;
+            if (!snippets.empty()) snippets.erase(formatted.substr(0, formatted.find('?')));
             sortedItems.push_back(std::move(formatted));
         }
     }
+    sortedItems.insert(sortedItems.end(), snippets.begin(), snippets.end());
     std::sort(sortedItems.begin(), sortedItems.end());
     sortedItems.erase(std::unique(sortedItems.begin(), sortedItems.end()), sortedItems.end());
     return sortedItems;
@@ -151,7 +153,8 @@ std::string JoinCompletionItems(const std::vector<std::string>& items, char sepa
 
 bool FilterDirectPopupItems(const std::vector<std::string>& sortedItems,
                             std::string_view typedPrefix,
-                            std::vector<std::string>& outFiltered) {
+                            std::vector<std::string>& outFiltered,
+                            bool exactSnippet) {
     outFiltered.clear();
     outFiltered.reserve(sortedItems.size());
     for (const auto& s : sortedItems) {
@@ -161,7 +164,7 @@ bool FilterDirectPopupItems(const std::vector<std::string>& sortedItems,
         }
     }
     if (outFiltered.empty()) return false;
-    if (outFiltered.size() == 1) {
+    if (!exactSnippet && outFiltered.size() == 1) {
         std::string_view bare = outFiltered[0];
         size_t q = bare.find('?');
         if (q != std::string_view::npos) bare = bare.substr(0, q);

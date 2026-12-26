@@ -1,0 +1,149 @@
+{
+    "if": {
+        "prefix": "if",
+        "indentSize": 4,
+        "body": [
+            "if ($0) {",
+            "    ",
+            "}"
+        ],
+        "description": "条件分支"
+    },
+    "ife": {
+        "prefix": "ife",
+        "indentSize": 4,
+        "body": [
+            "if ($0) {",
+            "    ",
+            "} else {",
+            "    ",
+            "}"
+        ],
+        "description": "条件分支和备选分支"
+    },
+    "else": {
+        "prefix": "else",
+        "indentSize": 4,
+        "body": [
+            "else {",
+            "    $0",
+            "}"
+        ],
+        "description": "备选分支"
+    },
+    "elif": {
+        "prefix": "elif",
+        "indentSize": 4,
+        "body": [
+            "else if ($0) {",
+            "    ",
+            "}"
+        ],
+        "description": "追加条件分支"
+    },
+    "while": {
+        "prefix": "while",
+        "indentSize": 4,
+        "body": [
+            "while ($0) {",
+            "    ",
+            "}"
+        ],
+        "description": "条件循环"
+    },
+    "for": {
+        "prefix": "for",
+        "indentSize": 4,
+        "body": [
+            "for ($0) {",
+            "    ",
+            "}"
+        ],
+        "description": "计数循环"
+    },
+    "fori": {
+        "prefix": "fori",
+        "indentSize": 4,
+        "body": [
+            "for (int i = 0; i < $0; i++) {",
+            "    ",
+            "}"
+        ],
+        "description": "使用索引 i 的计数循环"
+    },
+    "do": {
+        "prefix": "do",
+        "indentSize": 4,
+        "body": [
+            "do {",
+            "    $0",
+            "} while ();"
+        ],
+        "description": "先执行再判断的循环"
+    },
+    "switch": {
+        "prefix": "switch",
+        "indentSize": 4,
+        "body": [
+            "switch ($0) {",
+            "    case :",
+            "        break;",
+            "    default:",
+            "        break;",
+            "}"
+        ],
+        "description": "多路分支"
+    },
+    "struct": {
+        "prefix": "struct",
+        "indentSize": 4,
+        "body": [
+            "typedef struct {",
+            "    $0",
+            "} ;"
+        ],
+        "description": "结构体类型定义"
+    },
+    "enum": {
+        "prefix": "enum",
+        "indentSize": 4,
+        "body": [
+            "typedef enum {",
+            "    $0",
+            "} ;"
+        ],
+        "description": "枚举类型定义"
+    },
+    "C File Header": {
+        "prefix": "doxyd",
+        "body": [
+            "/**",
+            " * @file    ${TM_FILENAME}",
+            " * @brief   $0",
+            " * @author  ${USER}",
+            " * @date    ${CURRENT_YEAR}-${CURRENT_MONTH}-${CURRENT_DATE}",
+            " */"
+        ],
+        "description": "C/C++ 文件头"
+    },
+    "C/C++ Mixed Compilation Header": {
+        "prefix": "cmix",
+        "body": [
+            "#ifndef ${TM_FILENAME_BASE:/upcase}_H",
+            "#define ${TM_FILENAME_BASE:/upcase}_H",
+            "",
+            "#ifdef __cplusplus",
+            "extern \"C\" {",
+            "#endif",
+            "",
+            "$0",
+            "",
+            "#ifdef __cplusplus",
+            "}",
+            "#endif",
+            "",
+            "#endif"
+        ],
+        "description": "C/C++ 混合编译头文件"
+    }
+}
