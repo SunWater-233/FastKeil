@@ -65,7 +65,7 @@ public static class History
         { return null; }
     }
 
-    public static ReleaseInfo[] Read(Package pack, string root, string folder, string web, CancellationToken ct)
+    public static ReleaseInfo[] Read(Package pack, string root, string web, CancellationToken ct)
     {
         var main = Load(web, pack.Entry);
         var local = new Dictionary<string, XElement>();
@@ -84,22 +84,36 @@ public static class History
                 if (ValidVersion(version)) releases.TryAdd(version, release);
             }
         }
-        var versions = new[] { pack.Version }.Concat(releases.Keys).Concat(pack.Local).Where(ValidVersion).Distinct();
+        // Older downloads can outlive a release being removed from the online PDSC.
+        var folder = CachedArchive.Folder(root);
+        string prefix = pack.Entry.Id + ".";
+        var archives = Directory.Exists(folder) ? Directory.EnumerateFiles(folder, "*.pack")
+            .Select(path => Path.GetFileNameWithoutExtension(path))
+            .Where(name => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .Select(name => name[prefix.Length..]) : [];
+        var versions = new[] { pack.Version }.Concat(releases.Keys).Concat(pack.Local).Concat(archives).Where(ValidVersion).Distinct();
         var results = new List<ReleaseInfo>();
         foreach (string version in versions)
         {
             ct.ThrowIfCancellationRequested();
             var entry = pack.Entry with { Version = version };
+            var archive = CachedArchive.PathFor(root, entry);
+            bool cached = File.Exists(archive);
             var release = releases.GetValueOrDefault(version);
-            var source = release?.Parent?.Parent;
             var actual = local.GetValueOrDefault(version);
+            if (actual == null && cached && Load(Path.ChangeExtension(archive, ".pdsc"), entry) is { } saved &&
+                saved.Element("releases")?.Element("release") is { } first && Attr(first, "version") == version)
+            {
+                actual = saved;
+                release ??= first;
+            }
+            var source = release?.Parent?.Parent;
             var doc = actual ?? source ?? main;
             string baseUrl = Text(source, "url");
             string custom = Attr(release, "url").Trim();
             var meta = new Descriptor(version, Text(doc, "description"), baseUrl, custom, []);
             var target = new Package(entry, meta, pack.Local);
             string location = target.Current ? InstalledPath(root, target) : "";
-            bool cached = CachedArchive.Paths(root, folder, entry).Any(File.Exists);
             string url = "";
             if (pack.Version.Length > 0 && (release != null || version == pack.Version))
             {
@@ -113,6 +127,7 @@ public static class History
                 .Where(x => x.Length > 0).Distinct().ToArray() ?? [];
             var fields = new List<string>();
             if (location != "") fields.Add("安装位置    " + location);
+            if (cached) fields.Add("Keil 共享缓存    " + archive);
             if (url != "") fields.Add("下载地址    " + url);
             if (Text(doc, "repository") is { Length: > 0 } repo) fields.Add("源码仓库    " + repo);
             if (Attr(release, "tag") is { Length: > 0 } tag) fields.Add("版本标签    " + tag);

@@ -16,7 +16,7 @@ public partial class MainWindow : Window
 {
     readonly IPackService service;
     readonly SettingsStore settings;
-    readonly string original, folder;
+    readonly string original;
     Snapshot state = new([], [], 0, []);
     CancellationTokenSource? batch, query;
     CancellationTokenSource view = new();
@@ -46,13 +46,13 @@ public partial class MainWindow : Window
         public void Report(Job value) => Items.Enqueue(value);
     }
 
-    public MainWindow(IPackService service, string original, string folder, string packRoot, string uvExe,
+    public MainWindow(IPackService service, string original, string packRoot, string uvExe,
         SettingsStore settings, LaunchRequest? initialRequest = null)
     {
         this.packRoot = packRoot;
         this.uvExe = uvExe;
         this.settings = settings;
-        this.service = service; this.original = original; this.folder = folder;
+        this.service = service; this.original = original;
         if (initialRequest is { HasAction: true }) pendingRequests.Enqueue(initialRequest);
         InitializeComponent();
         UpdateSettingsIndicator();
@@ -448,39 +448,36 @@ public partial class MainWindow : Window
     }
     async Task DeleteCache(Package target)
     {
-        CachedArchive[] files;
-        try { files = await Task.Run(() => CachedArchive.Inspect(packRoot, folder, target)); }
+        CachedArchive? file;
+        try { file = await Task.Run(() => CachedArchive.Inspect(packRoot, target)); }
         catch (Exception ex)
         {
             MessageBox.Show(this, ex.Message, "无法读取缓存", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
         if (!Ready || !IsVisible) return;
-        if (files.Length == 0)
+        if (file == null)
         {
             ShowMatches(target.Entry.Id);
             Status.Text = "缓存文件已不存在，已刷新版本列表";
             return;
         }
-        var paths = string.Join("\n\n", files.Select(f => $"{f.FullName}\n{f.Size / 1048576d:N2} MB"));
-        var prompt = $"删除 {target.Entry.Id}  {target.Version} 的 {files.Length} 份下载缓存？\n\n{paths}\n\n" +
+        var prompt = $"删除 {target.Entry.Id}  {target.Version} 与原版 Pack Installer 共用的下载缓存？\n\n" +
+            $"{file.FullName}\n{file.Size / 1048576d:N2} MB\n\n" +
             "已安装的软件包和其他版本将保留。再次安装时需重新下载或导入。";
         if (MessageBox.Show(this, prompt, "确认删除缓存", MessageBoxButton.YesNo, MessageBoxImage.Warning,
             MessageBoxResult.No) != MessageBoxResult.Yes) return;
         await Run("正在删除下载缓存", (_, ct) =>
         {
-            foreach (var file in files)
+            ct.ThrowIfCancellationRequested();
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                try
-                {
-                    file.Delete();
-                    inbox.Report(new(file.FullName, "缓存已删除", $"{file.Size / 1048576d:N2} MB"));
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    inbox.Report(new(file.FullName, "删除失败", ex.Message, true));
-                }
+                file.Delete();
+                inbox.Report(new(file.FullName, "缓存已删除", $"{file.Size / 1048576d:N2} MB"));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                inbox.Report(new(file.FullName, "删除失败", ex.Message, true));
             }
             return Task.CompletedTask;
         });
@@ -500,7 +497,11 @@ public partial class MainWindow : Window
     }
     void OpenDownloads(object sender, RoutedEventArgs e)
     {
-        try { Directory.CreateDirectory(folder); Process.Start(new ProcessStartInfo(folder) { UseShellExecute = true }); }
+        try
+        {
+            var folder = Directory.CreateDirectory(CachedArchive.Folder(packRoot));
+            Process.Start(new ProcessStartInfo(folder.FullName) { UseShellExecute = true });
+        }
         catch (Exception ex) { MessageBox.Show(this, ex.Message); }
     }
     void OpenOriginal(object sender, RoutedEventArgs e)

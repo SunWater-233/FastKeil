@@ -54,7 +54,6 @@ public partial class App : Application
                 return;
             }
 
-            var folder = Path.Combine(home, "Downloads");
             var root = File.ReadLines(Path.Combine(uv, "..", "TOOLS.INI"))
                 .First(x => x.StartsWith("RTEPATH=", StringComparison.OrdinalIgnoreCase)).Substring(8).Trim().Trim('"');
             var cli = Path.GetFullPath(Path.Combine(uv, "..", "ARM", "cmsis-toolbox", "bin", "cpackget.exe"));
@@ -70,8 +69,8 @@ public partial class App : Application
             client.DefaultRequestHeaders.UserAgent.ParseAdd("FastKeil/1.0");
             var service = new Transfers(
                 new Catalog(root, Path.Combine(home, "catalog-v3.json")),
-                root, folder, cli, client, LicenseWindow.Confirm, () => settings.Current);
-            var window = new MainWindow(service, original, folder, root, Path.Combine(uv, "UV4.exe"), settings, request);
+                root, cli, client, LicenseWindow.Confirm, () => settings.Current);
+            var window = new MainWindow(service, original, root, Path.Combine(uv, "UV4.exe"), settings, request);
             MainWindow = window;
             _ = KeilBridge.StartPipeServer(req => Dispatcher.BeginInvoke(() => window.EnqueueLaunchRequest(req)), ipcCts.Token);
             window.Show();

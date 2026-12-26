@@ -1,6 +1,6 @@
 namespace FastKeil.Core;
 
-// A deletion is limited to the exact files shown in the confirmation dialog.
+// RTEPATH is shared by µVision, Pack Installer and cpackget.
 public sealed class CachedArchive
 {
     public string FullName { get; }
@@ -14,15 +14,14 @@ public sealed class CachedArchive
         modified = file.LastWriteTimeUtc;
     }
 
-    internal static string[] Paths(string root, string folder, Entry entry) =>
-        [Path.Combine(folder, entry.Archive), Path.Combine(root, ".Download", entry.Archive)];
+    public static string Folder(string root) => Path.Combine(root, ".Download");
+    internal static string PathFor(string root, Entry entry) => Path.Combine(Folder(root), entry.Archive);
 
-    public static CachedArchive[] Inspect(string root, string folder, Package target)
+    public static CachedArchive? Inspect(string root, Package target)
     {
         History.InstalledPath(root, target); // Validate vendor, name and version before building paths.
-        return Paths(root, folder, target.Entry)
-            .Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase)
-            .Where(File.Exists).Select(path => new CachedArchive(new FileInfo(path))).ToArray();
+        var file = new FileInfo(PathFor(root, target.Entry));
+        return file.Exists ? new CachedArchive(file) : null;
     }
 
     public void Delete()

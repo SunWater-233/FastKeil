@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Security.Cryptography;
 
 namespace FastKeil.Core;
 
@@ -24,7 +25,7 @@ public interface IPackService
     Task Retry(RetryTarget[] targets, Snapshot current, int workers, IProgress<Job> progress, CancellationToken token);
 }
 
-public sealed class Transfers(Catalog catalog, string root, string folder, string cli, HttpClient http,
+public sealed class Transfers(Catalog catalog, string root, string cli, HttpClient http,
     Func<PackLicense, CancellationToken, Task<InstallChoice>>? confirm = null,
     Func<NetworkSettings>? settings = null) : IPackService
 {
@@ -32,7 +33,7 @@ public sealed class Transfers(Catalog catalog, string root, string folder, strin
 
     public Snapshot Read(CancellationToken token) => catalog.Load(token);
     public ReleaseInfo[] Versions(Package pack, CancellationToken token) =>
-        History.Read(pack, root, folder, catalog.FileFor(pack.Entry), token);
+        History.Read(pack, root, catalog.FileFor(pack.Entry), token);
 
     public async Task Remove(Package target, IProgress<Job> progress, CancellationToken token)
     {
@@ -61,7 +62,7 @@ public sealed class Transfers(Catalog catalog, string root, string folder, strin
             string output = (await stderr + "\n" + await stdout).Trim();
             if (process.ExitCode != 0 || File.Exists(descriptor))
                 throw new IOException($"无法移除 {key}。cpackget 退出码 {process.ExitCode}  {output}");
-            progress.Report(new(key, "已卸载", CachedArchive.Paths(root, folder, target.Entry).Any(File.Exists)
+            progress.Report(new(key, "已卸载", File.Exists(CachedArchive.PathFor(root, target.Entry))
                 ? "已保留下载缓存" : "无下载缓存"));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -111,31 +112,26 @@ public sealed class Transfers(Catalog catalog, string root, string folder, strin
 
     public async Task Fetch(Package[] items, int workers, bool install, IProgress<Job> progress, CancellationToken token)
     {
-        Directory.CreateDirectory(folder);
+        Directory.CreateDirectory(CachedArchive.Folder(root));
         var ready = new ConcurrentDictionary<string, string>();
         await Batch(items, workers, progress, token, async (p, ct) =>
         {
             string name = p.Entry.Archive;
             History.InstalledPath(root, p);
-            var paths = CachedArchive.Paths(root, folder, p.Entry);
-            var file = paths[0];
-            foreach (var cached in paths)
+            var file = CachedArchive.PathFor(root, p.Entry);
+            byte[]? descriptor = null;
+            if (File.Exists(file))
             {
-                if (!File.Exists(cached)) continue;
-                try
-                {
-                    VerifyPack(cached, p.Entry);
-                    if (cached != file) await CopyAtomic(cached, file, ct);
-                    ready[name] = file;
-                    progress.Report(new(name, "已缓存", file));
-                    return;
-                }
-                catch (Exception ex) when (ex is InvalidDataException or IOException or System.Xml.XmlException) { }
+                try { descriptor = VerifyPack(file, p.Entry); }
+                catch (Exception ex) when (ex is InvalidDataException or System.Xml.XmlException) { }
             }
-            await Download(p.Source(), file, 2L << 30, path => VerifyPack(path, p.Entry),
-                note => progress.Report(new(name, "下载中", note)), ct);
+            bool cached = descriptor != null;
+            if (!cached)
+                await Download(p.Source(), file, 2L << 30, path => descriptor = VerifyPack(path, p.Entry),
+                    note => progress.Report(new(name, "下载中", note)), ct);
+            await SaveDescriptor(file, descriptor!, ct);
             ready[name] = file;
-            progress.Report(new(name, "已下载", file));
+            progress.Report(new(name, cached ? "已缓存" : "已下载", file));
         }, x => x.Entry.Archive, x => new RetryTarget(install ? RetryKind.InstallPack : RetryKind.DownloadPack, Package: x));
         if (!install) return;
         // Never interrupt cpackget while it is modifying the shared repository.
@@ -150,7 +146,7 @@ public sealed class Transfers(Catalog catalog, string root, string folder, strin
 
     public async Task InstallLocal(string[] files, IProgress<Job> progress, CancellationToken token)
     {
-        Directory.CreateDirectory(folder);
+        Directory.CreateDirectory(CachedArchive.Folder(root));
         var distinct = files.Where(f => !string.IsNullOrWhiteSpace(f))
             .Select(Path.GetFullPath)
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -166,9 +162,10 @@ public sealed class Transfers(Catalog catalog, string root, string folder, strin
                 if (!File.Exists(source)) throw new FileNotFoundException("找不到本地软件包文件", source);
                 var entry = VerifyLocalPack(source);
                 History.InstalledPath(root, new Package(entry, null, []));
-                string staged = Path.Combine(folder, entry.Archive);
+                string staged = CachedArchive.PathFor(root, entry);
                 if (!string.Equals(source, Path.GetFullPath(staged), StringComparison.OrdinalIgnoreCase))
-                    await CopyAtomic(source, staged, token);
+                    await ImportArchive(source, staged, entry, token);
+                await SaveDescriptor(staged, VerifyPack(staged, entry), token);
                 await InstallArchive(staged, entry, label, retry, progress, token);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -275,15 +272,24 @@ public sealed class Transfers(Catalog catalog, string root, string folder, strin
         }
     }
 
-    static async Task CopyAtomic(string source, string destination, CancellationToken ct)
+    static async Task ImportArchive(string source, string destination, Entry entry, CancellationToken ct)
     {
+        await using var input = File.OpenRead(source);
+        if (File.Exists(destination))
+        {
+            await using var existing = File.OpenRead(destination);
+            if (input.Length == existing.Length &&
+                Enumerable.SequenceEqual(await SHA256.HashDataAsync(input, ct), await SHA256.HashDataAsync(existing, ct))) return;
+            throw new IOException("Keil 共享缓存中已有同名同版本但内容不同的包。请核对后先删除该版本的缓存。");
+        }
         string tmp = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            await using (var input = File.OpenRead(source))
             await using (var output = File.Create(tmp))
                 await input.CopyToAsync(output, ct);
-            File.Move(tmp, destination, true);
+            VerifyPack(tmp, entry);
+            ct.ThrowIfCancellationRequested();
+            File.Move(tmp, destination);
         }
         finally
         {
@@ -321,13 +327,44 @@ public sealed class Transfers(Catalog catalog, string root, string folder, strin
         }
     }
 
-    static void VerifyPack(string file, Entry entry)
+    static byte[] VerifyPack(string file, Entry entry)
     {
         using var zip = ZipFile.OpenRead(file);
         VerifyZipEntries(zip);
         var pdsc = zip.GetEntry(entry.Id + ".pdsc") ?? throw new InvalidDataException("软件包缺少匹配的 PDSC");
+        if (pdsc.Length > 32 << 20) throw new InvalidDataException("描述文件过大");
         using var stream = pdsc.Open();
-        if (Parse.Pdsc(stream, entry).Version != entry.Version) throw new InvalidDataException("软件包版本不一致");
+        byte[] bytes = new byte[pdsc.Length];
+        stream.ReadExactly(bytes);
+        using var input = new MemoryStream(bytes);
+        if (Parse.Pdsc(input, entry).Version != entry.Version) throw new InvalidDataException("软件包版本不一致");
+        return bytes;
+    }
+
+    // Keep the archive's versioned PDSC separate from the newest online descriptor in .Web.
+    static async Task SaveDescriptor(string archive, byte[] bytes, CancellationToken ct)
+    {
+        string path = Path.ChangeExtension(archive, ".pdsc");
+        var info = new FileInfo(path);
+        if (info.Exists && info.Length == bytes.Length && (await File.ReadAllBytesAsync(path, ct)).SequenceEqual(bytes)) return;
+        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllBytesAsync(tmp, bytes, ct);
+            ct.ThrowIfCancellationRequested();
+            Publish(tmp, path);
+        }
+        finally { if (File.Exists(tmp)) File.Delete(tmp); }
+    }
+
+    static void Publish(string tmp, string target)
+    {
+        // cpackget may mark both .Web and .Download files read-only.
+        var file = new FileInfo(target);
+        bool readOnly = file.Exists && file.IsReadOnly;
+        if (readOnly) file.IsReadOnly = false;
+        try { File.Move(tmp, target, true); }
+        finally { if (readOnly && File.Exists(target)) file.IsReadOnly = true; }
     }
 
     public static Entry VerifyLocalPack(string file)
@@ -420,7 +457,7 @@ public sealed class Transfers(Catalog catalog, string root, string folder, strin
             token.ThrowIfCancellationRequested();
             validate(temp);
             token.ThrowIfCancellationRequested();
-            File.Move(temp, target, true);
+            Publish(temp, target);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }

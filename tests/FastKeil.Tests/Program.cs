@@ -78,13 +78,15 @@ try
     Check(before.Devices.Length == 2 && before.Devices[1].Core == "M4" && catalog.Load(default).Parsed == 0, "variants, inherited processor, warm cache");
     var handler = new Mock();
     using var http = new HttpClient(handler);
-    var folder = Path.Combine(root, "downloads");
-    var service = new Transfers(catalog, root, folder, "unused", http);
+    var folder = Path.Combine(root, ".Download");
+    new FileInfo(catalog.IndexPath).IsReadOnly = true;
+    var service = new Transfers(catalog, root, "unused", http);
     var log = new Recorder();
     handler.Respond = name => Encoding.UTF8.GetBytes(name == "index.pidx" ? Index(5, "2.0.0") :
         name == "Test.Pack0.pdsc" ? "<html>blocked</html>" : Pdsc(name.Split('.')[1], "2.0.0"));
     await service.Refresh(before, 2, log, default);
     var after = catalog.Load(default);
+    Check(new FileInfo(catalog.IndexPath).IsReadOnly, "update shared read-only index and retain attribute");
     Check(handler.Peak == 2 && after.Parsed == 4 && after.Packs.Length == 5, "bounded concurrent metadata downloads");
     Check(log.Items.Count(j => j.Failed) == 1 && File.ReadAllText(old) == Pdsc("Pack0", "1.0.0"), "bad response isolated and original preserved");
     var failedPdsc = log.Items.Single(j => j.Failed);
@@ -130,7 +132,7 @@ try
         Mirrors = [new("https://example.test/", "https://mirror.test/cdn/")],
         FallbackToOrigin = true
     };
-    var mirroredService = new Transfers(catalog, root, Path.Combine(root, "mirror-dl"), "unused", http, null, () => mirrorSettings);
+    var mirroredService = new Transfers(catalog, Path.Combine(root, "mirror-test"), "unused", http, null, () => mirrorSettings);
     handler.RespondUri = uri =>
     {
         mirrorUris.Enqueue(uri.AbsoluteUri);
@@ -232,41 +234,49 @@ try
     await service.Fetch([list[1].Target], 1, false, log, default);
     Check(File.Exists(Path.Combine(folder, "Test.Pack0.1.0.0.pack")), "historical version download");
     var cachedTarget = list[1].Target;
-    var sharedFolder = Directory.CreateDirectory(Path.Combine(root, ".Download")).FullName;
-    var sharedPack = Path.Combine(sharedFolder, cachedTarget.Entry.Archive);
+    var sharedPack = Path.Combine(folder, cachedTarget.Entry.Archive);
     var sharedPdsc = Path.ChangeExtension(sharedPack, "pdsc");
-    var ownPack = Path.Combine(folder, cachedTarget.Entry.Archive);
-    File.Copy(ownPack, sharedPack);
-    File.WriteAllText(sharedPdsc, Pdsc("Pack0", "1.0.0"));
-    var copies = CachedArchive.Inspect(root, folder, cachedTarget);
-    Check(copies.Length == 2 && copies.All(x => x.Size > 0), "preview both download caches");
-    using (File.OpenRead(sharedPack))
+    Check(File.ReadAllText(sharedPdsc) == Pdsc("Pack0", "1.0.0") && File.ReadAllText(old) == releases,
+        "versioned shared descriptor matches download, newest .Web descriptor intact");
+    var preview = CachedArchive.Inspect(root, cachedTarget)!;
+    Check(preview.FullName == sharedPack && preview.Size > 0, "single Keil cache preview");
+    File.Delete(sharedPdsc);
+    handler.Calls.Clear();
+    await service.Fetch([cachedTarget], 1, false, log, default);
+    Check(handler.Calls.IsEmpty && File.Exists(sharedPdsc), "reuse original pack and restore missing PDSC offline");
+    File.WriteAllText(old, Pdsc("Pack0", "2.0.0"));
+    Check(service.Versions(complete.Packs[0], default).Any(r => r.Version == "1.0.0" && r.Cached &&
+        r.Metadata.Contains(sharedPack)), "show shared versions absent from current release list");
+    File.WriteAllText(old, releases);
+    if (OperatingSystem.IsWindows())
     {
-        copies[0].Delete();
-        if (OperatingSystem.IsWindows())
-        {
-            try { copies[1].Delete(); throw new Exception("deleted locked file"); }
-            catch (IOException) { Check(File.Exists(sharedPack), "locked cache deletion reports failure"); }
-        }
+        using var locked = File.OpenRead(sharedPack);
+        try { preview.Delete(); throw new Exception("deleted locked file"); }
+        catch (IOException) { Check(File.Exists(sharedPack), "locked cache deletion reports failure"); }
     }
-    Check(service.Versions(complete.Packs[0], default)[1].Cached &&
-        CachedArchive.Inspect(root, folder, cachedTarget).Single().FullName == sharedPack, "shared-only cache remains visible");
     File.AppendAllText(sharedPack, "changed");
-    try { copies[1].Delete(); throw new Exception("deleted changed file"); }
+    try { preview.Delete(); throw new Exception("deleted changed file"); }
     catch (IOException) { Check(File.Exists(sharedPack), "reject changed cache after preview"); }
     new FileInfo(sharedPack).IsReadOnly = true;
-    CachedArchive.Inspect(root, folder, cachedTarget).Single().Delete();
+    CachedArchive.Inspect(root, cachedTarget)!.Delete();
     var refreshed = service.Versions(complete.Packs[0], default);
     Check(!refreshed[1].Cached && refreshed[1].Downloadable && refreshed[0].Cached &&
         File.Exists(sharedPdsc) && File.Exists(renamedPack), "only exact archive removed, other version, metadata and original retained");
     try
     {
-        CachedArchive.Inspect(root, folder, cachedTarget with { Entry = cachedTarget.Entry with { Vendor = "../Test" } });
+        CachedArchive.Inspect(root, cachedTarget with { Entry = cachedTarget.Entry with { Vendor = "../Test" } });
         throw new Exception("accepted unsafe archive");
     }
     catch (InvalidDataException) { Check(true, "reject unsafe cache paths"); }
     await service.Fetch([cachedTarget], 1, false, log, default);
-    Check(File.Exists(ownPack), "download again after cache deletion");
+    Check(File.Exists(sharedPack), "download again after cache deletion");
+    var different = Path.Combine(root, "different.pack");
+    File.WriteAllBytes(different, Zip("Pack0", "1.0.0", true));
+    var clash = new Recorder();
+    var originalBytes = File.ReadAllBytes(sharedPack);
+    await service.InstallLocal([different], clash, default);
+    Check(clash.Items.Last().Failed && clash.Items.Last().Note.Contains("内容不同") &&
+        originalBytes.SequenceEqual(File.ReadAllBytes(sharedPack)), "local import cannot silently replace a different shared build");
     if (args.Contains("--cli"))
     {
         string cli = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -274,7 +284,7 @@ try
         Directory.CreateDirectory(Path.Combine(root, ".Local"));
         Directory.CreateDirectory(Path.Combine(root, ".Download"));
         File.WriteAllText(Path.Combine(catalog.Web, "update.cfg"), $"Date={DateTime.Now:dd-MM-yyyy}\nAuto=false\n");
-        var real = new Transfers(catalog, root, folder, cli, http);
+        var real = new Transfers(catalog, root, cli, http);
         var report = new Recorder();
         async Task Add(Package item)
         {
@@ -283,6 +293,8 @@ try
             Check(report.Items.Last().State == "已安装", "cpackget add " + item.Version);
         }
         await Add(list[1].Target);
+        Check(originalBytes.SequenceEqual(File.ReadAllBytes(sharedPack)) && File.Exists(sharedPdsc),
+            "cpackget installs directly from shared archive without truncation");
         var first = real.Read(default).Packs[0];
         Check(first.Upgradable && first.Local.SequenceEqual(["1.0.0"]), "update available");
         await Add(first);
@@ -296,16 +308,16 @@ try
             File.Exists(Path.Combine(root, ".Download", "Test.Pack0.1.0.0.pack")), "exact uninstall retains latest version and cache");
         await real.Remove(list[1].Target, report, default);
         Check(report.Items.Last().Failed && real.Read(default).Packs[0].Current, "stale uninstall refused");
-        foreach (var file in CachedArchive.Inspect(root, folder, both)) file.Delete();
+        CachedArchive.Inspect(root, both)!.Delete();
         var installedRelease = real.Versions(real.Read(default).Packs[0], default).Single(x => x.Version == "2.0.0");
-        Check(installedRelease.Target.Current && !installedRelease.Cached, "deleting both archive copies preserves installed package");
+        Check(installedRelease.Target.Current && !installedRelease.Cached, "deleting shared archive preserves installed package");
         await real.Remove(history.Single(x => x.Version == "2.0.0").Target, report, default);
         Check(real.Read(default).Packs[0].Local.Length == 0, "last version removed");
         var licensed = complete.Packs[1];
         File.WriteAllBytes(Path.Combine(folder, licensed.Entry.Archive), Zip("Pack1", "2.0.0", true));
         var answer = InstallChoice.Skip;
         var confirmations = 0;
-        var interactive = new Transfers(catalog, root, folder, cli, http, (review, ct) =>
+        var interactive = new Transfers(catalog, root, cli, http, (review, ct) =>
         {
             if (review.Text.Contains("FastKeil mock license") && review.Package == "Test.Pack1  2.0.0") confirmations++;
             return Task.FromResult(answer);
@@ -337,7 +349,7 @@ try
                     """);
         }
         var localConfirm = 0;
-        var localInteractive = new Transfers(catalog, root, folder, cli, http, (review, ct) =>
+        var localInteractive = new Transfers(catalog, root, cli, http, (review, ct) =>
         {
             if (review.Text.Contains("Local custom license")) localConfirm++;
             return Task.FromResult(InstallChoice.PackageOnly);
@@ -411,7 +423,7 @@ try
         sw.Restart();
         state = local.Load(default);
         Console.WriteLine($"warm {sw.ElapsedMilliseconds}ms");
-        var versions = new Transfers(local, pk, folder, "unused", http).Versions(state.Packs.Single(p => p.Entry.Id == "Keil.STM32F1xx_DFP"), default);
+        var versions = new Transfers(local, pk, "unused", http).Versions(state.Packs.Single(p => p.Entry.Id == "Keil.STM32F1xx_DFP"), default);
         Check(versions.Length >= 13 && versions.Any(x => x.Version == "2.4.0" && x.Notes.Contains("Library")), "real history and release notes");
         foreach (string q in new[] { "STM32F103C8T6", "GD32F407VET6", "STM32F407VGT6" })
         {
@@ -421,7 +433,7 @@ try
         if (args.Contains("--online"))
         {
             using var client = new HttpClient();
-            var live = new Transfers(local, pk, folder, "unused", client);
+            var live = new Transfers(local, root, "unused", client);
             var report = new Recorder();
             await live.Fetch(state.Packs.Where(p => p.Entry.Id == "ARM.Cortex_DFP").ToArray(), 2, false, report, default);
             foreach (var j in report.Items) Console.WriteLine(j);

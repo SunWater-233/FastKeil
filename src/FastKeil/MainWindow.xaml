@@ -147,7 +147,7 @@
     <TextBlock Grid.Column="3" Text="{Binding Status}" Style="{StaticResource Cell}" x:Name="versionState"/>
     <StackPanel Orientation="Horizontal" Grid.Column="4" VerticalAlignment="Center" IsEnabled="{Binding Ready,RelativeSource={RelativeSource AncestorType=Window}}">
      <Button x:Name="deleteCache" Visibility="Hidden" Content="删除缓存" Tag="cache" Click="RowAction"
-      ToolTip="仅删除此版本的下载缓存，保留已安装的软件包" Foreground="#B03F33" BorderBrush="#F0CBC5" Padding="9,4" FontSize="12" Margin="0,0,7,0"/>
+      ToolTip="删除此版本与原版共用的下载缓存，保留已安装的软件包" Foreground="#B03F33" BorderBrush="#F0CBC5" Padding="9,4" FontSize="12" Margin="0,0,7,0"/>
      <Button Content="下载" Tag="download" ToolTip="仅下载此版本" Click="RowAction" Padding="11,4" FontSize="12" IsEnabled="{Binding Release.Downloadable}" Margin="0,0,7,0"/>
      <Button Content="{Binding Action}" ToolTip="{Binding Tip}" x:Name="execute" IsEnabled="{Binding CanAct}" Click="RowAction" Padding="10,4" FontSize="12" MinWidth="58" Style="{StaticResource Primary}"/>
     </StackPanel>
@@ -174,7 +174,7 @@
       <ComboBoxItem>2</ComboBoxItem><ComboBoxItem>4</ComboBoxItem><ComboBoxItem>6</ComboBoxItem><ComboBoxItem>8</ComboBoxItem><ComboBoxItem>12</ComboBoxItem>
      </ComboBox>
      <Button x:Name="ImportPack" Click="ImportLocalPacks" Margin="0,0,8,0" ToolTip="导入本地 .pack 安装包（也支持直接拖放到窗口）" Content="导入本地包"/>
-     <Button Click="OpenDownloads"><StackPanel Orientation="Horizontal"><Path Stroke="#486077" Data="M1,2H7L9,4H17V14H1Z M1,6H17" StrokeLineJoin="Round" StrokeThickness="1.4" VerticalAlignment="Center" Margin="0,0,8,0"/><TextBlock Text="下载目录"/></StackPanel></Button>
+     <Button Click="OpenDownloads" ToolTip="打开与原版 Pack Installer 共用的 .Download 目录"><StackPanel Orientation="Horizontal"><Path Stroke="#486077" Data="M1,2H7L9,4H17V14H1Z M1,6H17" StrokeLineJoin="Round" StrokeThickness="1.4" VerticalAlignment="Center" Margin="0,0,8,0"/><TextBlock Text="下载目录"/></StackPanel></Button>
      <Button x:Name="SettingsBtn" Click="OpenSettings" Margin="8,0,0,0" Content="设置" ToolTip="网络代理与自定义镜像源"/>
      <Button Click="OpenOriginal" x:Name="Original" Margin="8,0,12,0" Content="打开原版"/>
      <Button Click="Refresh" x:Name="Sync" Style="{StaticResource Primary}"><StackPanel Orientation="Horizontal"><Path Stroke="White" StrokeThickness="1.5" Data="M2,8 A6.5,6.5 0 0 1 14,5 L14,1 M14,5H10 M14,9 A6.5,6.5 0 0 1 2,12 V16 M2,12H6" Margin="0,0,9,0" VerticalAlignment="Center"/><TextBlock Text="同步索引"/></StackPanel></Button>
