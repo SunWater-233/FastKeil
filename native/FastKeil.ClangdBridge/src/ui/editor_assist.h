@@ -60,7 +60,6 @@ private:
     EditorAssist() = default;
     static LRESULT CALLBACK GetMsgProc(int code, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK CallWndRetProc(int code, WPARAM wParam, LPARAM lParam);
-    static VOID CALLBACK RetriggerTimerProc(HWND hwnd, UINT msg, UINT_PTR idEvent, DWORD dwTime);
 
     bool TryHandleTabOnScintilla(HWND hwnd);
     void ArmRetriggerTimer(HWND hwnd, bool fromDelete);

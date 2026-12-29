@@ -32,6 +32,7 @@ add_library(FastKeil.ClangdBridge.Core STATIC
     src/ui/scintilla_bridge.cpp
     src/ui/snippets.cpp
     src/ui/editor_assist.cpp
+    src/ui/ui_dispatcher.cpp
 )
 
 target_include_directories(FastKeil.ClangdBridge.Core PUBLIC
@@ -104,6 +105,15 @@ foreach(test IN ITEMS bridge_test bridge_regression)
     set_tests_properties(${test} PROPERTIES TIMEOUT 60 WORKING_DIRECTORY "${scratch}"
         ENVIRONMENT "LOCALAPPDATA=${scratch};TEMP=${scratch};TMP=${scratch};FASTKEIL_KEIL_ABI=auto")
 endforeach()
+
+# Exercise the 5.33 adapter with no optional editor hooks installed.
+set(no_hooks "${CMAKE_CURRENT_BINARY_DIR}/scratch/bridge_v533")
+file(MAKE_DIRECTORY "${no_hooks}/FastKeil")
+file(WRITE "${no_hooks}/FastKeil/clangd-bridge.ini"
+    "log_level=2\nsnippets_enabled=0\nauto_retrigger_completion=0\nauto_function_parens=0\n")
+add_test(NAME bridge_v533 COMMAND bridge_regression)
+set_tests_properties(bridge_v533 PROPERTIES TIMEOUT 60 WORKING_DIRECTORY "${no_hooks}"
+    ENVIRONMENT "LOCALAPPDATA=${no_hooks};TEMP=${no_hooks};TMP=${no_hooks};FASTKEIL_KEIL_ABI=v533;FASTKEIL_TEST_NO_HOOKS=1")
 
 # Exercise the production forwarding path in isolation. The mock's hash and both
 # DLLs live in a separate test directory, never in the deployable bridge.

@@ -3,6 +3,7 @@
 #include "clangd_client.h"
 #include "editor_assist.h"
 #include "internal_types.h"
+#include "ui_dispatcher.h"
 
 #include <windows.h>
 #include <atomic>
@@ -47,24 +48,29 @@ private:
         std::shared_ptr<IKeilTuHandle> handle;
         std::string uri;
         std::wstring projectKey;
-        // Serialize resetting the shared ABI block with publishing a result. Never
-        // hold the map or queue lock when calling into the host.
-        std::recursive_mutex gate;
-        bool retired = false;
+        // Serialize ABI snapshots, resets and commits. Never held across a host call.
+        std::mutex gate;
+        std::atomic<bool> retired{false};
+        bool notifying = false;
         std::stop_source completion;
         std::stop_source syntax;
         TuArgs cachedArgs;
     };
 
-    struct CompletionTask {
+    struct Request {
         std::shared_ptr<TuSession> tu;
+        std::stop_token cancel;
+        uint64_t id = 0;
+        int32_t actionKind = 0;
+    };
+
+    struct CompletionTask : Request {
         TuArgs args;
         std::string uri;
         uint32_t line = 0;
         uint32_t column = 0;
         uint32_t caretLine = 0;
         uint32_t caretCol = 0;
-        int32_t actionKind = 0;
         char triggerChar = 0;
         char listSeparator = ' ';
         std::string currentWord;
@@ -77,15 +83,12 @@ private:
         LRESULT expectedPos = 0;
         LRESULT document = 0;
         std::vector<UnsavedFileCopy> unsaved;
-        std::stop_token cancel;
     };
 
-    struct SyntaxTask {
-        std::shared_ptr<TuSession> tu;
+    struct SyntaxTask : Request {
         TuArgs args;
         std::string uri;
         bool needReparse = false;
-        std::stop_token cancel;
         int32_t version = 0;
         bool wasAcp = false;
         std::string raw;
@@ -99,7 +102,9 @@ private:
     BridgeEngine(const BridgeEngine&) = delete;
     BridgeEngine& operator=(const BridgeEngine&) = delete;
 
-    void ShutdownLocked();
+    void Shutdown();
+    void CancelSession(TuSession& tu);
+    void PostResult(Request request, std::function<HostNotification(IKeilTuHandle&)> commit);
     bool PrepareSession(const TuArgs& tuArgs, bool& outForceReopen);
     bool SyncUnsavedFiles(const std::vector<UnsavedFileCopy>& unsaved,
                           const std::string& targetUri,
@@ -124,6 +129,9 @@ private:
 
     mutable std::mutex stateMu_;
     bool initialized_ = false;
+    bool stopping_ = false;
+    UiDispatcher results_;
+    std::atomic<uint64_t> nextRequest_{1};
     std::shared_ptr<IKeilAbiAdapter> adapter_;
     std::atomic<bool> stopWorkers_{ true };
     std::atomic<bool> hasAnyTu_{ false };

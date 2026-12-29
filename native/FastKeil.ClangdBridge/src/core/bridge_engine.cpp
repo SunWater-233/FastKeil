@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <utility>
 
 namespace fk {
 
@@ -47,9 +48,17 @@ BridgeEngine::~BridgeEngine() {
 }
 
 bool BridgeEngine::Init(int mode, std::shared_ptr<IKeilAbiAdapter> adapter) {
-    std::lock_guard<std::mutex> lk(stateMu_);
+    std::unique_lock lk(stateMu_);
+    if (stopping_) return false;
     if (mode == 2) {
-        ShutdownLocked();
+        if (!initialized_) return true;
+        stopping_ = true;
+        initialized_ = false;
+        lk.unlock();
+        Shutdown();
+        lk.lock();
+        adapter_.reset();
+        stopping_ = false;
         return true;
     }
 
@@ -66,6 +75,11 @@ bool BridgeEngine::Init(int mode, std::shared_ptr<IKeilAbiAdapter> adapter) {
     if (initialized_) return true;
 
     ConfigManager::Instance().Initialize(selfModule_);
+    if (!results_.Open()) {
+        LogMsg(1, "Could not create UI result window");
+        adapter_.reset();
+        return false;
+    }
     EditorAssist::Instance().SetDirectCompletionCallbacks(
         [this]() { return hasAnyTu_.load(); },
         [this](DirectCompletionRequest&& req) { ScheduleDirectScintillaCompletion(std::move(req)); });
@@ -115,6 +129,7 @@ void* BridgeEngine::CreateOrGetTU(int actionKind, const char* filePathAcp, const
     std::shared_ptr<TuSession> tu, previous;
     {
         std::lock_guard<std::mutex> lk(tuMu_);
+        if (stopWorkers_) return nullptr;
         auto& mapRef = isSyntax ? syntaxMap_ : ccMap_;
         auto it = mapRef.find(keyW);
         if (it == mapRef.end() || it->second->projectKey != projectKey) {
@@ -125,6 +140,7 @@ void* BridgeEngine::CreateOrGetTU(int actionKind, const char* filePathAcp, const
             tu->handle = std::move(handle);
             tu->projectKey = projectKey;
             tu->uri = PathWideToFileUri(fileW);
+            if (previous) previous->retired = true;
             mapRef[keyW] = tu;
         } else {
             tu = it->second;
@@ -132,17 +148,28 @@ void* BridgeEngine::CreateOrGetTU(int actionKind, const char* filePathAcp, const
         hasAnyTu_.store(true);
     }
 
-    if (previous) {
-        std::lock_guard lock(previous->gate);
-        previous->retired = true;
-        previous->completion.request_stop();
-        previous->syntax.request_stop();
+    if (previous) CancelSession(*previous);
+    std::stop_source old(std::nostopstate);
+    void* raw;
+    LogMsg(2, "Reset action=%d waiting for gate", actionKind);
+    {
+        std::lock_guard lock(tu->gate);
+        if (tu->retired) return nullptr;
+        // A host callback may synchronously start another action. It must
+        // retain its original strings, diagnostic maps and hMutex until return.
+        if (tu->notifying) {
+            auto next = adapter->CreateTuHandle();
+            if (!next) return nullptr;
+            tu->handle = std::move(next);
+            tu->notifying = false;
+        }
+        old = std::exchange(isSyntax ? tu->syntax : tu->completion, std::stop_source(std::nostopstate));
+        tu->handle->ResetForAction(actionKind, filePathAcp, prjPathAcp);
+        raw = tu->handle->RawAbiPtr();
     }
-    std::lock_guard lock(tu->gate);
-    if (tu->retired) return nullptr;
-    (isSyntax ? tu->syntax : tu->completion).request_stop();
-    tu->handle->ResetForAction(actionKind, filePathAcp, prjPathAcp);
-    return tu->handle->RawAbiPtr();
+    old.request_stop();
+    results_.DiscardCancelled();
+    return raw;
 }
 
 const char* BridgeEngine::ScheduleCodeCompletion(const char* filePathAcp, const void* rawUnsavedVec) {
@@ -160,20 +187,20 @@ const char* BridgeEngine::ScheduleCodeCompletion(const char* filePathAcp, const 
         tu = it->second;
     }
 
+    auto task = std::make_shared<CompletionTask>();
+    task->tu = tu;
     TuCompletionSnapshot snap;
-    std::stop_token cancel;
+    std::stop_source old(std::nostopstate);
     {
         std::lock_guard lock(tu->gate);
         if (tu->retired) return nullptr;
-        tu->completion.request_stop();
-        tu->completion = std::stop_source{};
-        cancel = tu->completion.get_token();
-        snap = tu->handle->SnapshotForCompletion();
+        old = std::exchange(tu->completion, std::stop_source{});
+        task->cancel = tu->completion.get_token();
+        task->id = nextRequest_++;
+        snap = tu->handle->SnapshotForCompletion(tu->notifying);
     }
-
-    auto task = std::make_shared<CompletionTask>();
-    task->tu = tu;
-    task->cancel = cancel;
+    old.request_stop();
+    results_.DiscardCancelled();
     task->args = std::move(snap.args);
     task->uri = PathWideToFileUri(task->args.filePathW);
     task->line = snap.line;
@@ -266,14 +293,18 @@ void BridgeEngine::ScheduleCheckSyntax(const char* filePathAcp, const void* rawU
 
     auto task = std::make_shared<SyntaxTask>();
     TuSyntaxSnapshot snap;
+    std::stop_source old(std::nostopstate);
     {
         std::lock_guard lock(tu->gate);
         if (tu->retired) return;
-        tu->syntax.request_stop();
-        tu->syntax = std::stop_source{};
+        old = std::exchange(tu->syntax, std::stop_source{});
+        task->id = nextRequest_++;
         task->cancel = tu->syntax.get_token();
         snap = tu->handle->SnapshotForSyntax();
     }
+    old.request_stop();
+    results_.DiscardCancelled();
+    task->actionKind = snap.actionKind;
     task->tu = tu;
     task->args = std::move(snap.args);
     task->uri = PathWideToFileUri(task->args.filePathW);
@@ -304,6 +335,7 @@ void BridgeEngine::Retire(const std::wstring& key, bool byProject) {
         for (auto* sessions : {&ccMap_, &syntaxMap_}) {
             std::erase_if(*sessions, [&](const auto& entry) {
                 if ((byProject ? entry.second->projectKey : entry.first) != key) return false;
+                entry.second->retired = true;
                 retired.push_back(entry.second);
                 return true;
             });
@@ -313,12 +345,8 @@ void BridgeEngine::Retire(const std::wstring& key, bool byProject) {
         });
         hasAnyTu_.store(!ccMap_.empty() || !syntaxMap_.empty());
     }
-    for (auto& tu : retired) {
-        std::lock_guard lock(tu->gate);
-        tu->retired = true;
-        tu->completion.request_stop();
-        tu->syntax.request_stop();
-    }
+    for (auto& tu : retired) CancelSession(*tu);
+    results_.DiscardCancelled();
     Enqueue([this, key, byProject] {
         if (byProject) {
             ConfigManager::Instance().CloseProject(key);
@@ -360,13 +388,16 @@ void BridgeEngine::ScheduleDirectScintillaCompletion(DirectCompletionRequest&& r
 
     auto task = std::make_shared<CompletionTask>();
     task->tu = tu;
+    std::stop_source old(std::nostopstate);
     {
         std::lock_guard lock(tu->gate);
         if (tu->retired) return;
-        tu->completion.request_stop();
-        tu->completion = std::stop_source{};
+        old = std::exchange(tu->completion, std::stop_source{});
         task->cancel = tu->completion.get_token();
+        task->id = nextRequest_++;
     }
+    old.request_stop();
+    results_.DiscardCancelled();
     task->isDirectPopup = true;
     task->allowSnippets = true; // OnRetriggerTimer already checked the editor and lexer style.
     task->columnAtCaret = true;
@@ -411,8 +442,20 @@ void BridgeEngine::QueueCompletion(const std::shared_ptr<CompletionTask>& task) 
     Enqueue([this, task] { RunCompletionTask(*task); }, task->cancel);
 }
 
-void BridgeEngine::ShutdownLocked() {
-    if (!initialized_) return;
+void BridgeEngine::CancelSession(TuSession& tu) {
+    std::stop_source completion(std::nostopstate), syntax(std::nostopstate);
+    {
+        std::lock_guard lock(tu.gate);
+        tu.retired = true;
+        completion = std::move(tu.completion);
+        syntax = std::move(tu.syntax);
+    }
+    // request_stop synchronously invokes registered condition-variable wakeups.
+    completion.request_stop();
+    syntax.request_stop();
+}
+
+void BridgeEngine::Shutdown() {
     std::vector<std::shared_ptr<TuSession>> sessions;
     {
         std::lock_guard lk(queueMu_);
@@ -425,14 +468,10 @@ void BridgeEngine::ShutdownLocked() {
         for (auto* map : {&ccMap_, &syntaxMap_})
             for (auto& entry : *map) sessions.push_back(entry.second);
     }
-    for (auto& tu : sessions) {
-        std::lock_guard lock(tu->gate);
-        tu->retired = true;
-        tu->completion.request_stop();
-        tu->syntax.request_stop();
-    }
+    for (auto& tu : sessions) CancelSession(*tu);
     if (worker_.joinable()) worker_.join();
     EditorAssist::Instance().Uninstall();
+    results_.Close();
     client_.Shutdown();
     awaiting_.clear();
     activeProject_.clear();
@@ -444,8 +483,6 @@ void BridgeEngine::ShutdownLocked() {
         hwndToKey_.clear();
         hasAnyTu_.store(false);
     }
-    adapter_.reset();
-    initialized_ = false;
     LogMsg(1, "BridgeEngine shut down cleanly.");
 }
 
@@ -554,12 +591,54 @@ void BridgeEngine::WorkerLoop() {
     }
 }
 
+void BridgeEngine::PostResult(Request request, std::function<HostNotification(IKeilTuHandle&)> commit) {
+    LogMsg(2, "Result #%llu action=%d enqueue", request.id, request.actionKind);
+    // Capture the result, session and generation only, never the task's input buffers.
+    auto deliver = [this, request, commit = std::move(commit)] {
+        const auto& [tu, cancel, id, action] = request;
+        LogMsg(2, "Result #%llu action=%d UI waiting for gate", id, action);
+        std::shared_ptr<IKeilTuHandle> handle;
+        HostNotification notify;
+        {
+            std::lock_guard lock(tu->gate);
+            const auto& current = (action == 7 || action == 8) ? tu->syntax : tu->completion;
+            if (stopWorkers_ || tu->retired || cancel.stop_requested() || cancel != current.get_token()) {
+                LogMsg(2, "Result #%llu dropped: %s", id,
+                       stopWorkers_ ? "shutdown" : tu->retired ? "retired" : "superseded");
+                return;
+            }
+            handle = tu->handle;
+            notify = commit(*handle);
+            if (!notify) {
+                LogMsg(2, "Result #%llu committed without callback", id);
+                return;
+            }
+            tu->notifying = true;
+        }
+
+        // Keep this specific handle alive even if the callback resets, removes
+        // or closes its own TU. No bridge lock is held inside the host.
+        struct Finish {
+            TuSession& tu;
+            ~Finish() {
+                std::lock_guard lock(tu.gate);
+                tu.notifying = false;
+            }
+        } finish{*tu};
+        LogMsg(2, "Result #%llu action=%d callback enter", id, action);
+        notify();
+        LogMsg(2, "Result #%llu action=%d callback return", id, action);
+    };
+    if (!results_.Post(request.id, request.cancel, std::move(deliver)))
+        LogMsg(2, "Result #%llu dropped: %s", request.id, request.cancel.stop_requested() ? "cancelled" : "UI post failed");
+}
+
 void BridgeEngine::RunCompletionTask(CompletionTask& task) {
     auto t0 = std::chrono::steady_clock::now();
     bool forceReopen = false;
     if (!PrepareSession(task.args, forceReopen)) {
-        std::lock_guard lock(task.tu->gate);
-        if (!task.isDirectPopup && !task.cancel.stop_requested()) task.tu->handle->NotifyCompletionDone(true);
+        if (!task.isDirectPopup)
+            PostResult(task, [](IKeilTuHandle& tu) { return tu.CommitCompletionDone(true); });
         return;
     }
 
@@ -599,13 +678,12 @@ void BridgeEngine::RunCompletionTask(CompletionTask& task) {
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
 
-        std::lock_guard lock(task.tu->gate);
         if (task.cancel.stop_requested() || stopWorkers_) return;
         if (task.isDirectPopup) {
             std::vector<std::string> filtered;
             bool show = FilterDirectPopupItems(sortedItems, task.typedPrefix, filtered, exactSnippet);
-            LogMsg(2, "DirectRetrigger prefix='%s' (%s:%u:%u) -> %zu/%zu items in %lld ms",
-                   task.typedPrefix.c_str(), WideToUtf8(task.args.filePathW).c_str(),
+            LogMsg(2, "DirectRetrigger #%llu (%s:%u:%u) -> %zu/%zu items in %lld ms",
+                   task.id, WideToUtf8(task.args.filePathW).c_str(),
                    task.line, queryCol, filtered.size(), sortedItems.size(), static_cast<long long>(ms));
             if (show) {
                 EditorAssist::Instance().UpdateCallableCompletions(task.targetHwnd, std::move(callableSymbols), task.cancel);
@@ -633,13 +711,15 @@ void BridgeEngine::RunCompletionTask(CompletionTask& task) {
             }
         }
 
-        LogMsg(2, "Completion action=%d prefix='%s' inj=%d (%s:%u:%u q=%u:%u) -> %zu items in %lld ms",
-               task.actionKind, task.typedPrefix.c_str(), task.injectedPrefix ? 1 : 0,
+        LogMsg(2, "Completion #%llu action=%d inj=%d (%s:%u:%u q=%u:%u) -> %zu items in %lld ms",
+               task.id, task.actionKind, task.injectedPrefix ? 1 : 0,
                WideToUtf8(task.args.filePathW).c_str(),
                task.line, task.column, task.line, queryCol,
                sortedItems.size(), static_cast<long long>(ms));
 
-        task.tu->handle->PublishCompletion(outcome);
+        PostResult(task, [outcome = std::move(outcome)](IKeilTuHandle& tu) mutable {
+            return tu.CommitCompletion(std::move(outcome));
+        });
     } else if (task.actionKind == 4 || task.actionKind == 5 || task.actionKind == 10) {
         JsonValue res;
         bool ok = client_.RequestSignatureHelp(task.uri, pos.line, pos.character, task.triggerChar, 4000, res, task.cancel);
@@ -652,23 +732,22 @@ void BridgeEngine::RunCompletionTask(CompletionTask& task) {
 
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
-        LogMsg(2, "SignatureHelp action=%d (%s:%u:%u) -> len=%zu hl=[%d,%d] in %lld ms",
-               task.actionKind, WideToUtf8(task.args.filePathW).c_str(), task.line, task.column,
+        LogMsg(2, "SignatureHelp #%llu action=%d (%s:%u:%u) -> len=%zu hl=[%d,%d] in %lld ms",
+               task.id, task.actionKind, WideToUtf8(task.args.filePathW).c_str(), task.line, task.column,
                outcome.calltip.size(), outcome.highlightStart, outcome.highlightEnd, static_cast<long long>(ms));
 
-        std::lock_guard lock(task.tu->gate);
-        if (!task.cancel.stop_requested() && !stopWorkers_) task.tu->handle->PublishSignatureHelp(outcome);
+        PostResult(task, [outcome = std::move(outcome)](IKeilTuHandle& tu) mutable {
+            return tu.CommitSignatureHelp(std::move(outcome));
+        });
     } else {
-        std::lock_guard lock(task.tu->gate);
-        if (!task.cancel.stop_requested() && !stopWorkers_) task.tu->handle->NotifyCompletionDone(false);
+        PostResult(task, [](IKeilTuHandle& tu) { return tu.CommitCompletionDone(false); });
     }
 }
 
 void BridgeEngine::RunSyntaxTask(const std::shared_ptr<SyntaxTask>& task) {
     bool forceReopen = false;
     if (!PrepareSession(task->args, forceReopen)) {
-        std::lock_guard lock(task->tu->gate);
-        if (!task->cancel.stop_requested()) task->tu->handle->PublishDiagnostics({});
+        PostResult(*task, [](IKeilTuHandle& tu) { return tu.CommitDiagnostics({}); });
         return;
     }
     if (task->cancel.stop_requested()) return;
@@ -701,8 +780,9 @@ void BridgeEngine::DeliverDiagnostics() {
             outcome.diagnostics = BuildKeilDiagnostics(pd, task->raw, task->wasAcp,
                                                        client_.UsesUtf8Offsets(), task->args.filePathW);
         }
-        std::lock_guard lock(task->tu->gate);
-        if (!task->cancel.stop_requested() && !stopWorkers_) task->tu->handle->PublishDiagnostics(outcome);
+        PostResult(*task, [outcome = std::move(outcome)](IKeilTuHandle& tu) mutable {
+            return tu.CommitDiagnostics(std::move(outcome));
+        });
     }
 }
 

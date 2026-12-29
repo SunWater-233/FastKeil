@@ -7,24 +7,22 @@
 #include "keil_version.h"
 #include "mini_json.h"
 #include "scintilla_bridge.h"
+#include "ui_wait.h"
 
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
-#include <mutex>
 #include <string>
 #include <vector>
 
 namespace {
 
-std::mutex g_cbMu;
-std::condition_variable g_cbCv;
+const DWORD uiThread = GetCurrentThreadId();
 std::atomic<int> g_ccCount{ 0 };
 std::atomic<int> g_synCount{ 0 };
 std::string g_lastCompletion;
@@ -39,10 +37,9 @@ int32_t g_firstDiagSev = -1;
 
 int __cdecl MockUvCallback(int msgId, void* param) {
     auto* data = static_cast<fk::abi::v543::TUData*>(param);
-    if (!data) return 0;
+    if (!data || GetCurrentThreadId() != uiThread) return 0;
     WaitForSingleObject(data->hMutex, INFINITE);
     {
-        std::lock_guard<std::mutex> lk(g_cbMu);
         if (msgId == 0x4c) {
             g_lastCompletion = data->completionList;
             g_lastCalltip = data->calltipResult;
@@ -67,7 +64,6 @@ int __cdecl MockUvCallback(int msgId, void* param) {
         }
     }
     ReleaseMutex(data->hMutex);
-    g_cbCv.notify_all();
     return 1;
 }
 
@@ -220,8 +216,7 @@ int main() {
     auto t0 = std::chrono::steady_clock::now();
     pGetCC(mainPathAcp.c_str(), &unsaved);
     {
-        std::unique_lock<std::mutex> lk(g_cbMu);
-        if (!g_cbCv.wait_for(lk, std::chrono::seconds(8), [&] { return g_ccCount.load() > prevCc; })) {
+        if (!PumpUntil(std::chrono::seconds(8), [&] { return g_ccCount.load() > prevCc; })) {
             std::printf("FAIL: Timed out waiting for completion callback 0x4c\n");
             return 1;
         }
@@ -241,8 +236,7 @@ int main() {
     t0 = std::chrono::steady_clock::now();
     pGetCC(mainPathAcp.c_str(), &unsaved);
     {
-        std::unique_lock<std::mutex> lk(g_cbMu);
-        if (!g_cbCv.wait_for(lk, std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; }) ||
+        if (!PumpUntil(std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; }) ||
             g_lastCompletion.find("MODER?0") == std::string::npos) {
             std::printf("FAIL: Missing warm completion callback or member\n");
             return 1;
@@ -272,8 +266,7 @@ int main() {
     prevCc = g_ccCount.load();
     pGetCC(mainPathAcp.c_str(), &unsavedCall);
     {
-        std::unique_lock<std::mutex> lk(g_cbMu);
-        if (!g_cbCv.wait_for(lk, std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; })) {
+        if (!PumpUntil(std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; })) {
             std::printf("FAIL: Timed out waiting for calltip callback\n");
             return 1;
         }
@@ -302,8 +295,7 @@ int main() {
     int prevSyn = g_synCount.load();
     pCheckSyntax(mainPathAcp.c_str(), &unsavedBad);
     {
-        std::unique_lock<std::mutex> lk(g_cbMu);
-        if (!g_cbCv.wait_for(lk, std::chrono::seconds(6), [&] { return g_synCount.load() > prevSyn; })) {
+        if (!PumpUntil(std::chrono::seconds(6), [&] { return g_synCount.load() > prevSyn; })) {
             std::printf("FAIL: Timed out waiting for CheckSyntax callback 0x49\n");
             return 1;
         }
@@ -379,8 +371,7 @@ int main() {
         prevCc = g_ccCount.load();
         pGetCC(mainPathAcp.c_str(), &unsavedPrefix);
         {
-            std::unique_lock<std::mutex> lk(g_cbMu);
-            if (!g_cbCv.wait_for(lk, std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; })) {
+            if (!PumpUntil(std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; })) {
                 std::printf("FAIL: Timed out waiting for actionKind=1 prefix completion\n");
                 return 1;
             }
@@ -416,8 +407,7 @@ int main() {
         prevCc = g_ccCount.load();
         pGetCC(mainPathAcp.c_str(), &unsavedTab);
         {
-            std::unique_lock<std::mutex> lk(g_cbMu);
-            if (!g_cbCv.wait_for(lk, std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; })) {
+            if (!PumpUntil(std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; })) {
                 std::printf("FAIL: Timed out waiting for tab-indented completion\n");
                 return 1;
             }
@@ -590,11 +580,11 @@ int main() {
         diag.messageAcp = "test error";
         diag.filePathAcp = "C:\\test\\a.c";
         synOut.diagnostics.push_back(diag);
-        handle->PublishDiagnostics(synOut);
+        handle->CommitDiagnostics(synOut);
         auto* rawTu = static_cast<fk::abi::v543::TUData*>(handle->RawAbiPtr());
         if (rawTu->diagMap.size() != 1 || rawTu->diagMap["C:\\test\\a.c"].size() != 1 ||
             rawTu->diagMap["C:\\test\\a.c"][0].line != 12 || rawTu->diagMap["C:\\test\\a.c"][0].message != "test error") {
-            std::printf("FAIL: V543TuHandle PublishDiagnostics mapping mismatch\n");
+            std::printf("FAIL: V543TuHandle CommitDiagnostics mapping mismatch\n");
             return 1;
         }
         std::printf("[PASS] Multi-version ABI profile resolution & adapter layer!\n");
@@ -926,8 +916,7 @@ int main() {
         prevCc = g_ccCount.load();
         pGetCC(mainPathAcp.c_str(), &unsaved);
         {
-            std::unique_lock<std::mutex> lk(g_cbMu);
-            if (!g_cbCv.wait_for(lk, std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; }) ||
+            if (!PumpUntil(std::chrono::seconds(5), [&] { return g_ccCount.load() > prevCc; }) ||
                 g_lastCompletion.find("Sewrvo_SpinTo?1") == std::string::npos) {
                 std::printf("FAIL: live Sew prefix did not complete the unsaved function\n");
                 return 1;
@@ -1014,8 +1003,7 @@ int main() {
             int prev = g_ccCount.load();
             pGetCC(mainPathAcp.c_str(), &unsavedKw);
             {
-                std::unique_lock<std::mutex> lk(g_cbMu);
-                if (!g_cbCv.wait_for(lk, std::chrono::seconds(5), [&] { return g_ccCount.load() > prev; })) {
+                if (!PumpUntil(std::chrono::seconds(5), [&] { return g_ccCount.load() > prev; })) {
                     std::printf("FAIL: Timed out waiting for keyword completion '%s'\n", prefix);
                     return false;
                 }
@@ -1064,8 +1052,7 @@ int main() {
         };
         int before = g_synCount.load();
         pCheckSyntax(mainPathAcp.c_str(), &files);
-        std::unique_lock lk(g_cbMu);
-        bool ready = g_cbCv.wait_for(lk, std::chrono::seconds(8), [&] { return g_synCount > before; });
+        bool ready = PumpUntil(std::chrono::seconds(8), [&] { return g_synCount > before; });
         bool correct = error ? g_firstDiagMsg.find(error) != std::string::npos : !g_lastDiagCount;
         if (!ready || tu->hasError || !correct) {
             std::printf("FAIL: syntax ready=%d failed=%d diag='%s'\n", ready, tu->hasError, g_firstDiagMsg.c_str());

@@ -22,6 +22,12 @@ constexpr int kMsgSyntaxReady     = 0x49;
 constexpr int kMsgCompletionReady = 0x4c;
 constexpr int kMsgStatusBarText   = 0x835;
 
+struct AbiLock {
+    explicit AbiLock(HANDLE mutex) : mutex_(mutex) { WaitForSingleObject(mutex_, INFINITE); }
+    ~AbiLock() { ReleaseMutex(mutex_); }
+    HANDLE mutex_;
+};
+
 class V543TuHandle final : public IKeilTuHandle {
 public:
     V543TuHandle() {
@@ -42,7 +48,7 @@ public:
 
     void ResetForAction(int actionKind, const char* filePathAcp, const char* prjPathAcp) override {
         // Match original UVAC.dll 0x1001d5c0 reset behavior
-        WaitForSingleObject(data_.hMutex, INFINITE);
+        AbiLock lock(data_.hMutex);
         data_.actionKind = actionKind;
         data_.filePath = filePathAcp ? filePathAcp : "";
         data_.prjPath = prjPathAcp ? prjPathAcp : "";
@@ -53,13 +59,12 @@ public:
         data_.extraFlags = nullptr;
         data_.calltipResult.clear();
         data_.hasError = 0;
-        ReleaseMutex(data_.hMutex);
     }
 
-    TuCompletionSnapshot SnapshotForCompletion() override {
+    TuCompletionSnapshot SnapshotForCompletion(bool preserveResult) override {
         TuCompletionSnapshot snap;
-        WaitForSingleObject(data_.hMutex, INFINITE);
-        data_.calltipResult = data_.currentWord;
+        AbiLock lock(data_.hMutex);
+        if (!preserveResult) data_.calltipResult = data_.currentWord;
         FillTuArgsLocked(snap.args);
         snap.line = data_.line;
         snap.column = data_.column;
@@ -69,49 +74,42 @@ public:
         snap.triggerChar = data_.triggerChar;
         snap.listSeparator = data_.listSeparator ? data_.listSeparator : ' ';
         snap.currentWord = data_.currentWord;
-        ReleaseMutex(data_.hMutex);
         return snap;
     }
 
     TuSyntaxSnapshot SnapshotForSyntax() override {
         TuSyntaxSnapshot snap;
-        WaitForSingleObject(data_.hMutex, INFINITE);
+        AbiLock lock(data_.hMutex);
         FillTuArgsLocked(snap.args);
+        snap.actionKind = data_.actionKind;
         snap.needReparse = (data_.needReparse != 0);
         data_.needReparse = 0;
-        ReleaseMutex(data_.hMutex);
         return snap;
     }
 
-    void PublishCompletion(const CompletionOutcome& outcome) override {
-        UvCallbackFn cb = nullptr;
-        WaitForSingleObject(data_.hMutex, INFINITE);
-        data_.completionList = outcome.completionList;
+    HostNotification CommitCompletion(CompletionOutcome outcome) override {
+        AbiLock lock(data_.hMutex);
+        data_.completionList = std::move(outcome.completionList);
         if (outcome.updateTriggerChar) {
             data_.triggerChar = outcome.newTriggerChar;
         }
         data_.hasError = outcome.ok ? 0 : 1;
-        cb = data_.callback;
-        ReleaseMutex(data_.hMutex);
-        if (cb) cb(kMsgCompletionReady, &data_);
+        return Notification(kMsgCompletionReady);
     }
 
-    void PublishSignatureHelp(const SignatureOutcome& outcome) override {
-        UvCallbackFn cb = nullptr;
-        WaitForSingleObject(data_.hMutex, INFINITE);
-        data_.calltipResult = outcome.calltip;
+    HostNotification CommitSignatureHelp(SignatureOutcome outcome) override {
+        AbiLock lock(data_.hMutex);
+        data_.calltipResult = std::move(outcome.calltip);
         data_.calltipHighlightStart = outcome.highlightStart;
         data_.calltipHighlightEnd = outcome.highlightEnd;
         data_.hasError = outcome.ok ? 0 : 1;
-        cb = data_.callback;
-        ReleaseMutex(data_.hMutex);
-        if (cb) cb(kMsgCompletionReady, &data_);
+        return Notification(kMsgCompletionReady);
     }
 
-    void PublishDiagnostics(const SyntaxOutcome& outcome) override {
+    HostNotification CommitDiagnostics(SyntaxOutcome outcome) override {
         std::vector<DiagItem> abiDiags;
         abiDiags.reserve(outcome.diagnostics.size());
-        for (const auto& src : outcome.diagnostics) {
+        for (auto& src : outcome.diagnostics) {
             DiagItem dst;
             dst.severity = src.severity;
             dst.line = src.line;
@@ -120,14 +118,13 @@ public:
             dst.fixitStartCol = src.fixitStartCol;
             dst.fixitEndLine = src.fixitEndLine;
             dst.fixitEndCol = src.fixitEndCol;
-            dst.message = src.messageAcp;
-            dst.filePath = src.filePathAcp;
-            dst.fixitText = src.fixitTextAcp;
+            dst.message = std::move(src.messageAcp);
+            dst.filePath = std::move(src.filePathAcp);
+            dst.fixitText = std::move(src.fixitTextAcp);
             abiDiags.push_back(std::move(dst));
         }
 
-        UvCallbackFn cb = nullptr;
-        WaitForSingleObject(data_.hMutex, INFINITE);
+        AbiLock lock(data_.hMutex);
         data_.diagMap2 = std::move(data_.diagMap);
         data_.diagMap.clear();
         data_.skippedRanges.clear();
@@ -135,21 +132,21 @@ public:
             data_.diagMap[data_.filePath] = std::move(abiDiags);
         }
         data_.hasError = outcome.ok ? 0 : 1;
-        cb = data_.callback;
-        ReleaseMutex(data_.hMutex);
-        if (cb) cb(kMsgSyntaxReady, &data_);
+        return Notification(kMsgSyntaxReady);
     }
 
-    void NotifyCompletionDone(bool failed) override {
-        UvCallbackFn cb = nullptr;
-        WaitForSingleObject(data_.hMutex, INFINITE);
+    HostNotification CommitCompletionDone(bool failed) override {
+        AbiLock lock(data_.hMutex);
         if (failed) data_.hasError = 1;
-        cb = data_.callback;
-        ReleaseMutex(data_.hMutex);
-        if (cb) cb(kMsgCompletionReady, &data_);
+        return Notification(kMsgCompletionReady);
     }
 
 private:
+    HostNotification Notification(int message) {
+        if (!data_.callback) return {};
+        return [this, cb = data_.callback, message] { cb(message, &data_); };
+    }
+
     void FillTuArgsLocked(TuArgs& out) const {
         out.filePathW = NormalizePathWide(AcpToWide(data_.filePath));
         out.prjPathW = data_.prjPath.empty() ? L"" : NormalizePathWide(AcpToWide(data_.prjPath));

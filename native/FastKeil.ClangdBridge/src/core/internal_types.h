@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -42,6 +43,7 @@ struct TuCompletionSnapshot {
 
 // Version-agnostic snapshot taken right before scheduling syntax checking.
 struct TuSyntaxSnapshot {
+    int32_t actionKind = 0;
     TuArgs args;
     bool needReparse = false;
 };
@@ -79,6 +81,8 @@ struct SyntaxOutcome {
     std::vector<InternalDiag> diagnostics;
 };
 
+using HostNotification = std::function<void()>;
+
 // Opaque handle owning a version-specific Keil TU block.
 // BridgeEngine never dereferences or depends on any Keil binary struct layout.
 class IKeilTuHandle {
@@ -92,22 +96,17 @@ public:
     virtual void ResetForAction(int actionKind, const char* filePathAcp, const char* prjPathAcp) = 0;
 
     // Snapshot input fields under the TU mutex before scheduling completion/calltip.
-    virtual TuCompletionSnapshot SnapshotForCompletion() = 0;
+    virtual TuCompletionSnapshot SnapshotForCompletion(bool preserveResult) = 0;
 
     // Snapshot input fields under the TU mutex before scheduling syntax checking.
     virtual TuSyntaxSnapshot SnapshotForSyntax() = 0;
 
-    // Publish completion list and invoke UV4.exe's completion callback outside the TU mutex.
-    virtual void PublishCompletion(const CompletionOutcome& outcome) = 0;
-
-    // Publish signature help / calltip and invoke UV4.exe's completion callback outside the TU mutex.
-    virtual void PublishSignatureHelp(const SignatureOutcome& outcome) = 0;
-
-    // Publish diagnostics and invoke UV4.exe's syntax callback outside the TU mutex.
-    virtual void PublishDiagnostics(const SyntaxOutcome& outcome) = 0;
-
-    // Notify UV4.exe that completion finished without updating the list (e.g. error or no-op).
-    virtual void NotifyCompletionDone(bool failed) = 0;
+    // Commit only. Invoke the returned notification with the handle alive
+    // and all bridge and ABI locks released.
+    virtual HostNotification CommitCompletion(CompletionOutcome outcome) = 0;
+    virtual HostNotification CommitSignatureHelp(SignatureOutcome outcome) = 0;
+    virtual HostNotification CommitDiagnostics(SyntaxOutcome outcome) = 0;
+    virtual HostNotification CommitCompletionDone(bool failed) = 0;
 };
 
 // Version-specific Keil ABI adapter (e.g., MDK 5.43, future MDK 5.33, or safe unsupported fallback).

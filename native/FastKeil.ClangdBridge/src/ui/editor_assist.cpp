@@ -104,7 +104,8 @@ void EditorAssist::InstallOnCurrentThread() {
         snippets_.Initialize(cfg.dataDir);
     }
 
-    showPopupMsg_ = RegisterWindowMessageW(L"FastKeil_ShowAutoC_v1");
+    showPopupMsg_ = RegisterWindowMessageW(cfg.isUvClang ? L"FastKeil_ShowAutoC_AC6_v1"
+                                                        : L"FastKeil_ShowAutoC_AC5_v1");
     postAutoCMsg_ = RegisterWindowMessageW(cfg.isUvClang ? L"FastKeil_PostAutoC_AC6_v1"
                                                          : L"FastKeil_PostAutoC_AC5_v1");
     retriggerTimerId_ = cfg.isUvClang ? 0x464B0001u : 0x464B0002u;
@@ -191,7 +192,10 @@ void EditorAssist::PostDirectPopup(HWND hwnd, LRESULT document, LRESULT expected
         pendingPopup_.cancel = cancel;
         pendingPopup_.list = std::move(list);
     }
-    PostMessageA(hwnd, showPopupMsg_, 0, 0);
+    if (!PostMessageA(hwnd, showPopupMsg_, 0, 0)) {
+        std::lock_guard lock(popupMu_);
+        if (pendingPopup_.cancel == cancel) pendingPopup_ = {};
+    }
 }
 
 void EditorAssist::UpdateCallableCompletions(HWND hwnd, std::unordered_set<std::string> symbols,
@@ -236,7 +240,10 @@ void EditorAssist::ArmRetriggerTimer(HWND hwnd, bool fromDelete) {
     }
     pendingTimerHwnd_ = hwnd;
     pendingTimerFromDelete_ = fromDelete;
-    SetTimer(hwnd, retriggerTimerId_, kRetriggerDebounceMs, &EditorAssist::RetriggerTimerProc);
+    // KillTimer cannot retract an already queued WM_TIMER. Never put a
+    // pointer into this DLL in a message that might outlive Uninstall().
+    if (!SetTimer(hwnd, retriggerTimerId_, kRetriggerDebounceMs, nullptr))
+        pendingTimerHwnd_ = nullptr;
 }
 
 void EditorAssist::CancelRetriggerTimer() {
@@ -245,10 +252,6 @@ void EditorAssist::CancelRetriggerTimer() {
         pendingTimerHwnd_ = nullptr;
         pendingTimerFromDelete_ = false;
     }
-}
-
-VOID CALLBACK EditorAssist::RetriggerTimerProc(HWND hwnd, UINT, UINT_PTR, DWORD) {
-    Instance().OnRetriggerTimer(hwnd);
 }
 
 void EditorAssist::OnRetriggerTimer(HWND hwnd) {
@@ -415,7 +418,13 @@ LRESULT CALLBACK EditorAssist::GetMsgProc(int code, WPARAM wParam, LPARAM lParam
     if (code == HC_ACTION && wParam == PM_REMOVE && lParam != 0) {
         MSG* msg = reinterpret_cast<MSG*>(lParam);
 
-        if (self.showPopupMsg_ != 0 && msg->message == self.showPopupMsg_) {
+        if (msg->message == WM_TIMER && msg->wParam == self.retriggerTimerId_ &&
+            msg->hwnd && msg->hwnd == self.pendingTimerHwnd_) {
+            self.OnRetriggerTimer(msg->hwnd);
+            msg->message = WM_NULL;
+            msg->wParam = 0;
+            msg->lParam = 0;
+        } else if (self.showPopupMsg_ != 0 && msg->message == self.showPopupMsg_) {
             bool mine = false;
             {
                 std::lock_guard<std::mutex> lk(self.popupMu_);
